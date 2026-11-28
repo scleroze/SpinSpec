@@ -289,7 +289,13 @@ int main(int argc, char **argv)
 
     puts("Diagonalization:");
 
-    for (unsigned k = 0; k <= m->nspins; k++) {
+    const unsigned center = (m->nspins + 1u) / 2u;
+
+    for (unsigned step = 0; step <= m->nspins; step++) {
+
+        unsigned k = (step % 2u == 0u)
+            ? center + step / 2u
+            : center - (step + 1u) / 2u;
 
         double t = wall_seconds();
 
