@@ -29,3 +29,7 @@ bin/matrix_graph_test
 *.bak
 *.tmp
 *~
+
+# SpinSpec Desktop generated files
+/build/
+/desktop/*.exe
