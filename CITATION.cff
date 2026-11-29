@@ -5,6 +5,7 @@ message: >-
 type: software
 license: GPL-3.0-or-later
 version: 1.2.0
+doi: "10.5281/zenodo.24537577"
 date-released: 2026-11-25
 title: "SpinSpec: Quantum simulation of NMR spectra"
 authors:
