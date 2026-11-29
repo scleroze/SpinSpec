@@ -51,6 +51,6 @@ The group-resolved mode divides this operator into observer groups, calculates c
 
 For scientific work record the precise source version, **full input `.set` file**, observer group assignments, magnetic field, FWHM, plot limits and CSV exports. Observer groups are set in the browser and **are not saved in `.set` files**. The web deployment retained pre-existing local copies of model examples during upgrade; **their exact contents have not yet been proven identical to every file under `examples/` in this repository**. Saving the calculation input is essential.
 
-**Citation:** cite this specific GitHub release using the repository `CITATION.cff`. The Zenodo DOI [10.5281/zenodo.23696822](https://doi.org/10.5281/zenodo.23696822) archives **SpinSpec v1.0.0**, not this v1.2.0 release.
+**Citation:** SpinSpec **v1.2.0** is archived at Zenodo with version-specific DOI [10.5281/zenodo.24537577](https://doi.org/10.5281/zenodo.24537577); the author and version metadata are in the repository `CITATION.cff`. The earlier DOI [10.5281/zenodo.23696822](https://doi.org/10.5281/zenodo.23696822) remains specific to **v1.0.0**.
 
 **License:** GPL-3.0-or-later. Older versions remain available under their existing tags and Releases.
