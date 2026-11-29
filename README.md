@@ -4,9 +4,9 @@ SpinSpec is a spin-1/2 nuclear magnetic resonance (NMR) spectrum simulator. It c
 
 Online project: https://nmrspec.org
 
-[![Zenodo DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.23696822.svg)](https://doi.org/10.5281/zenodo.23696822)
+[![SpinSpec v1.2.0 DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24537577.svg)](https://doi.org/10.5281/zenodo.24537577)
 
-**Current release:** [SpinSpec v1.2.0](https://github.com/scleroze/SpinSpec/releases/tag/v1.2.0) (25 November 2026). The [v1.0.0 archived scientific release](https://doi.org/10.5281/zenodo.23696822) has DOI [10.5281/zenodo.23696822](https://doi.org/10.5281/zenodo.23696822); that DOI refers to v1.0.0, not v1.2.0.
+**Current release:** [SpinSpec v1.2.0](https://github.com/scleroze/SpinSpec/releases/tag/v1.2.0) (25 November 2026); Zenodo DOI: [10.5281/zenodo.24537577](https://doi.org/10.5281/zenodo.24537577). The earlier [v1.0.0 archive](https://doi.org/10.5281/zenodo.23696822) retains its own version-specific DOI [10.5281/zenodo.23696822](https://doi.org/10.5281/zenodo.23696822).
 
 ## What's new in SpinSpec 1.2.0
 
@@ -178,6 +178,6 @@ SpinSpec's original source code is distributed under the **GNU General Public Li
 
 The numerical C engine uses GNU Scientific Library (GSL), also under GPL. A standalone installation must provide the dependencies described above. The online service at [nmrspec.org](https://nmrspec.org) is a separate hosted deployment.
 
-**Academic citation:** if SpinSpec contributes to published NMR calculations, please cite the software and its version. See [CITATION.cff](CITATION.cff) for author metadata and the suggested citation. For scientific work performed with version **v1.0.0**, cite: Kupriyanov, P. (2026). *SpinSpec: Quantum simulation of NMR spectra* (Version 1.0.0) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.23696822. Citation is requested as an academic practice; it is not an additional restriction under the GPL.
+**Academic citation:** if SpinSpec contributes to published NMR calculations, please cite the software and its version. See [CITATION.cff](CITATION.cff) for author metadata and the suggested citation. For **v1.2.0**, cite: Kupriyanov, P. (2026). *SpinSpec: Quantum simulation of NMR spectra* (Version 1.2.0) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24537577. For scientific work performed with **v1.0.0**, use its original version-specific DOI: https://doi.org/10.5281/zenodo.23696822. Citation is requested as an academic practice; it is not an additional restriction under the GPL.
 
 Copyright (c) 2026 Pavel Kupriyanov for the original SpinSpec contributions, subject to verification of any employer or contributor rights.
