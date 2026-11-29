@@ -6,6 +6,7 @@
 #include "set_reader.h"
 #include "spectrum.h"
 #include "run_store.h"
+#include "binary_spectrum.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,6 +14,7 @@
 #include <locale.h>
 #include <stdint.h>
 #include <errno.h>
+#include <string.h>
 
 #define BUFFER_LIMIT (64u * 1024u * 1024u)
 #define TILE_COLS 128
@@ -30,6 +32,9 @@ typedef struct {
     FILE *file;
     const SSEnergyLevels *levels;
     size_t line_count;
+
+    int binary;
+    SSBinaryWriter binary_writer;
 
     Accumulator ac;
     Accumulator dc;
@@ -151,7 +156,11 @@ static int write_entry(
     if (!isfinite(frequency) || frequency < 0.0)
         return -1;
 
-    if (fprintf(w->file,
+    if (w->binary) {
+        if (ss_binary_write(entry, &w->binary_writer) != 0)
+            return -1;
+
+    } else if (fprintf(w->file,
         "%u,%u,%zu,%zu,"
         "%.17g,%.17g,%.17g,%.17g\n",
         (unsigned)a,
@@ -186,11 +195,15 @@ int main(int argc, char **argv)
 {
     setlocale(LC_NUMERIC, "C");
 
-    if (argc != 3) {
+    const int binary =
+        argc == 4 && strcmp(argv[3], "--binary") == 0;
+
+    if (argc != 3 && !binary) {
 
         fprintf(stderr,
-            "Usage: %s input.set output.csv\n",
-            argv[0]);
+            "Usage: %s input.set output.csv\n"
+            "       %s input.set output.ssp --binary\n",
+            argv[0], argv[0]);
 
         return EXIT_FAILURE;
     }
@@ -277,6 +290,9 @@ int main(int argc, char **argv)
     printf("Dimension: %zu\n", basis.dimension);
     printf("Field: %.12g mT\n", m->field_mt);
     printf("FWHM: %.12g Hz\n", input.fwhm_hz);
+
+    printf("Output format: %s\n",
+           binary ? "SSP v1" : "CSV");
 
     printf("Candidate transitions: %llu\n",
            (unsigned long long)candidates);
@@ -399,10 +415,24 @@ int main(int argc, char **argv)
 
     writer.file = csv;
     writer.levels = &levels;
+    writer.binary = binary;
 
     double export_start = wall_seconds();
 
-    if (fprintf(csv,
+    if (binary) {
+
+        if (ss_binary_begin(
+                &writer.binary_writer,
+                csv,
+                m->nspins,
+                m->field_mt,
+                input.fwhm_hz,
+                &levels) != 0) {
+            fprintf(stderr, "Cannot write binary header\n");
+            goto cleanup;
+        }
+
+    } else if (fprintf(csv,
         "block_a,block_b,dim_a,dim_b,"
         "energy_a_hz,energy_b_hz,"
         "frequency_hz,total_strength\n") < 0)
@@ -430,6 +460,13 @@ int main(int argc, char **argv)
             exported_total, stats.expected_strength)) {
 
         fprintf(stderr, "Export sum rule FAILED.\n");
+        goto cleanup;
+    }
+
+    if (binary &&
+        ss_binary_finish(&writer.binary_writer) != 0) {
+
+        fprintf(stderr, "Cannot finalize binary spectrum\n");
         goto cleanup;
     }
 
