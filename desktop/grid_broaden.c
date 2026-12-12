@@ -53,11 +53,15 @@ int main(int argc, char **argv)
     setlocale(LC_NUMERIC, "C");
     gsl_set_error_handler_off();
 
-    if (argc != 4 && argc != 6) {
+    const int right_margin =
+        argc == 5 && strcmp(argv[4], "--right-margin") == 0;
+
+    if (argc != 4 && argc != 6 && !right_margin) {
 
         fprintf(stderr,
             "Usage: %s input.grid.csv FWHM "
-            "output.csv [min_hz max_hz]\n",
+            "output.csv [min_hz max_hz | --right-margin]\n"
+            "  --right-margin: extend the output by 10 FWHM\n",
             argv[0]);
 
         return EXIT_FAILURE;
@@ -140,6 +144,27 @@ int main(int argc, char **argv)
 
     double min_hz = 0.0;
     double max_hz = grid_max;
+    size_t render_count = count;
+
+    /*
+     * A grid ends just beyond its last possible transition frequency,
+     * not beyond its broadened profile. Append zero-strength nodes
+     * before convolution, so the last line has a visible right wing.
+     * The original grid and its moment/sum checks remain unchanged.
+     * This also works when reusing a grid with a different linewidth.
+     */
+    if (right_margin) {
+        double extra = ceil(10.0 * (fwhm / step));
+        if (!isfinite(extra) || extra < 1.0 ||
+            extra > (double)(MAX_NODES - count)) {
+            fprintf(stderr, "Right margin exceeds grid size limit\n");
+            goto cleanup;
+        }
+        render_count += (size_t)extra;
+        max_hz = (render_count - 1) * step;
+        if (!isfinite(max_hz) || max_hz <= grid_max)
+            goto cleanup;
+    }
 
     if (argc == 6) {
 
@@ -154,8 +179,8 @@ int main(int argc, char **argv)
         }
     }
 
-    strength = calloc(count, sizeof(double));
-    spectrum = calloc(count, sizeof(double));
+    strength = calloc(render_count, sizeof(double));
+    spectrum = calloc(render_count, sizeof(double));
 
     if (!strength || !spectrum)
         goto cleanup;
@@ -210,6 +235,10 @@ int main(int argc, char **argv)
     printf("Grid nodes: %zu\n", count);
     printf("Grid step: %.12g Hz\n", step);
     printf("Grid maximum: %.12g Hz\n", grid_max);
+    if (right_margin) {
+        printf("Rendering nodes: %zu\n", render_count);
+        printf("Right display margin: %.12g Hz\n", max_hz-grid_max);
+    }
     printf("Field: %.12g mT\n", field);
     printf("Original FWHM: %.12g Hz\n", original_fwhm);
     printf("New FWHM: %.12g Hz\n", fwhm);
@@ -233,7 +262,7 @@ int main(int argc, char **argv)
     fflush(stdout);
 
     if (ss_lorentz_fft(
-            strength, count, step,
+            strength, render_count, step,
             fwhm, spectrum) != 0) {
 
         fprintf(stderr, "FFT convolution failed\n");
@@ -250,7 +279,7 @@ int main(int argc, char **argv)
 
     size_t exported = 0;
 
-    for (size_t i = 0; i < count; i++) {
+    for (size_t i = 0; i < render_count; i++) {
 
         double frequency = i * step;
         double value = spectrum[i];
