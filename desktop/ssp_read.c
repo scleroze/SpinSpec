@@ -4,6 +4,9 @@
 #include <string.h>
 #include <math.h>
 #include <locale.h>
+#include <errno.h>
+#include "frequency_grid.h"
+#include "lorentz_fft.h"
 
 #define CHUNK 4096u
 
@@ -57,14 +60,271 @@ static double getdouble(const unsigned char *p)
     return value;
 }
 
+static int matches(double actual, double expected)
+{
+    return isfinite(actual) &&
+           isfinite(expected) &&
+           fabs(actual - expected) <=
+               1e-10 * fmax(1.0, fabs(expected));
+}
+
+static int write_grid(
+    FILE *out,
+    const SSFrequencyGrid *g,
+    double field,
+    double fwhm,
+    double ac,
+    double dc,
+    double expected_moment)
+{
+    Accumulator total = {0};
+    Accumulator moment = {0};
+
+    for (size_t i = 0; i < g->count; i++) {
+        double f = i * g->step_hz;
+
+        add(&total, g->strength[i]);
+        add(&moment, f * g->strength[i]);
+    }
+
+    if (!matches(total.sum, ac) ||
+        !matches(moment.sum, expected_moment)) {
+
+        fprintf(stderr, "Grid conservation FAILED\n");
+        return -1;
+    }
+
+    if (fprintf(out,
+        "# SSGRID v1\n"
+        "# step_hz=%.17g\n"
+        "# nodes=%zu\n"
+        "# field_mt=%.17g\n"
+        "# fwhm_hz=%.17g\n"
+        "# ac_strength=%.17g\n"
+        "# dc_strength=%.17g\n"
+        "# first_moment=%.17g\n"
+        "frequency_hz,strength\n",
+        g->step_hz, g->count,
+        field, fwhm,
+        ac, dc, moment.sum) < 0)
+        return -1;
+
+    for (size_t i = 0; i < g->count; i++) {
+        if (fprintf(out, "%.17g,%.17g\n",
+            i * g->step_hz,
+            g->strength[i]) < 0)
+            return -1;
+    }
+
+    printf("\nGrid step: %.12g Hz\n", g->step_hz);
+    printf("Grid nodes: %zu\n", g->count);
+    printf("Grid strength: %.15g\n", total.sum);
+    printf("Grid strength error: %.6e\n",
+           fabs(total.sum - ac));
+    printf("Original first moment: %.15g\n",
+           expected_moment);
+    printf("Grid first moment: %.15g\n",
+           moment.sum);
+    printf("Grid moment error: %.6e\n",
+           fabs(moment.sum - expected_moment));
+
+    puts("Grid strength conservation: PASSED");
+    puts("Grid first moment conservation: PASSED");
+
+    return 0;
+}
+
+
+/* Local spectrum: bin nearby AC transitions on a shifted grid. Distant
+ * Lorentzian wings are evaluated at both window endpoints and linearly
+ * interpolated, with a pointwise absolute error bound. */
+#define WINDOW_MAX_NODES 2000000u
+
+typedef struct {
+    double left, right, step, fwhm, padded_span;
+    size_t intervals, pad;
+    Accumulator near, far, tail_left, tail_right, tail_error;
+} Window;
+
+static int parse_finite(const char *text, double *value)
+{
+    char *end;
+    errno = 0;
+    double v = strtod(text, &end);
+    if (end == text || *end || errno || !isfinite(v))
+        return -1;
+    *value = v;
+    return 0;
+}
+
+static int init_window(Window *w, SSFrequencyGrid *g,
+                       double requested_step, double guard)
+{
+    double span = w->right - w->left;
+    if (w->left < 0.0 || !isfinite(span) || span <= 0.0 ||
+        requested_step <= 0.0 || w->fwhm <= 0.0 ||
+        requested_step / w->fwhm > 0.100000000001 ||
+        guard <= 0.0) {
+        fprintf(stderr, "Invalid window: require 0 <= left < right, "
+                        "0 < step <= FWHM/10 and guard > 0\n");
+        return -1;
+    }
+
+    double n = ceil(span / requested_step);
+    if (!isfinite(n) || n < 1.0 || n > WINDOW_MAX_NODES - 4u) {
+        fprintf(stderr, "Requested window contains too many nodes\n");
+        return -1;
+    }
+    w->intervals = (size_t)n;
+    w->step = span / n;
+    if (w->step <= 0.0 || w->right - w->step == w->right ||
+        w->left + w->step == w->left) {
+        fprintf(stderr, "Step below frequency precision\n");
+        return -1;
+    }
+
+    double p = ceil(guard / w->step);
+    if (!isfinite(p) || p < 1.0 ||
+        n + 2.0*p + 3.0 > WINDOW_MAX_NODES) {
+        fprintf(stderr, "Padded window too large; reduce window or guard\n");
+        return -1;
+    }
+    w->pad = (size_t)p;
+    w->padded_span = (n + 2.0*p)*w->step;
+
+    if (ss_grid_init(g, w->padded_span, w->step) != 0 ||
+        g->count < w->intervals + 2*w->pad + 1 ||
+        g->count > WINDOW_MAX_NODES) {
+        fprintf(stderr, "Cannot initialize local grid\n");
+        return -1;
+    }
+    return 0;
+}
+
+static int window_add(Window *w, SSFrequencyGrid *g,
+                      double frequency, double strength)
+{
+    if (strength == 0.0)
+        return 0;
+
+    double rel = (frequency - w->left) + w->pad*w->step;
+    if (rel >= 0.0 && rel <= w->padded_span) {
+        if (ss_grid_add(g, rel, strength) != 0)
+            return -1;
+        add(&w->near, strength);
+        return 0;
+    }
+
+    /* Outside the padded grid, each profile is monotonic on the
+     * displayed interval. Linear interpolation of its endpoint values
+     * has error <= min(endpoint variation, W^2 max|L''|/8).
+     * |L''| <= 6 S h / (pi (d_min^2+h^2)^2). */
+    const double h = w->fwhm/2.0;
+    const double pi = acos(-1.0);
+    double da = frequency - w->left;
+    double db = frequency - w->right;
+    double d = fmin(fabs(da), fabs(db));
+    double a = (strength/pi)*(h/(da*da+h*h));
+    double b = (strength/pi)*(h/(db*db+h*h));
+    double r = (w->right-w->left)/hypot(d,h);
+    double error = fmin(fabs(a-b), 0.75*r*r*fmax(a,b));
+    if (!isfinite(a) || !isfinite(b) || !isfinite(error))
+        return -1;
+    add(&w->far, strength);
+    add(&w->tail_left, a);
+    add(&w->tail_right, b);
+    add(&w->tail_error, error);
+    return 0;
+}
+
+static int write_window(FILE *out, const Window *w,
+                        const SSFrequencyGrid *g, double ac)
+{
+    Accumulator sum = {0};
+    for (size_t i = 0; i < g->count; ++i)
+        add(&sum, g->strength[i]);
+    if (!matches(sum.sum, w->near.sum) ||
+        !matches(w->near.sum + w->far.sum, ac) ||
+        !isfinite(w->tail_left.sum) || !isfinite(w->tail_right.sum) ||
+        !isfinite(w->tail_error.sum)) {
+        fprintf(stderr, "Local grid strength check FAILED\n");
+        return -1;
+    }
+
+    double *y = calloc(g->count, sizeof(*y));
+    if (!y)
+        return -1;
+    int result = -1;
+    if (ss_lorentz_fft(g->strength, g->count, w->step, w->fwhm, y) != 0)
+        goto done;
+    if (fprintf(out, "frequency_hz,intensity\n") < 0)
+        goto done;
+
+    double peak = 0.0;
+    double previous = -1.0;
+    double roundoff = 1e-12*(w->near.sum/(acos(-1.0)*(w->fwhm/2.0))
+        + fmax(w->tail_left.sum, w->tail_right.sum));
+    if (!isfinite(roundoff))
+        goto done;
+    for (size_t i = 0; i <= w->intervals; ++i) {
+        double t = (double)i/(double)w->intervals;
+        double f = i == w->intervals ? w->right : w->left + i*w->step;
+        double value = y[w->pad+i] +
+            (1.0-t)*w->tail_left.sum + t*w->tail_right.sum;
+        if (!isfinite(value) || value < -roundoff || f <= previous)
+            goto done;
+        value = fmax(0.0, value);
+        if (fprintf(out, "%.17g,%.17g\n", f, value) < 0)
+            goto done;
+        previous = f;
+        peak = fmax(peak, value);
+    }
+
+    printf("\nLocal window: %.12g .. %.12g Hz\n", w->left, w->right);
+    printf("Grid step: %.12g Hz\n", w->step);
+    printf("Padded grid nodes: %zu\n", g->count);
+    printf("Exported points: %zu\n", w->intervals+1);
+    printf("Guard per side: %.12g Hz\n", w->pad*w->step);
+    printf("Near AC strength: %.15g\n", w->near.sum);
+    printf("Far AC strength: %.15g\n", w->far.sum);
+    puts("Local grid strength conservation: PASSED");
+    printf("Single-line gridding bound: %.6g %% of line peak\n",
+           100.0*pow(w->step/w->fwhm, 2));
+    printf("Far-wing interpolation error bound: %.6g (strength/Hz)\n",
+           w->tail_error.sum);
+    printf("Maximum intensity: %.15g (strength/Hz)\n", peak);
+    if (peak > 0.0) {
+        double pct = 100.0*(w->tail_error.sum/peak);
+        printf("Far-wing error bound relative to window peak: %.6g %%\n", pct);
+        if (pct > 0.1)
+            puts("WARNING: increase guard for tighter far-wing accuracy");
+    }
+    puts("DC excluded; area-normalized Lorentzian");
+    result = 0;
+
+done:
+    free(y);
+    return result;
+}
+
 int main(int argc, char **argv)
 {
     setlocale(LC_NUMERIC, "C");
 
-    if (argc != 2 && argc != 3) {
+    int grid_mode =
+        argc == 5 && strcmp(argv[2], "--grid") == 0;
+
+    int window_mode = (argc == 8 || argc == 9) &&
+                      strcmp(argv[2], "--window") == 0;
+
+    if ((argc != 2 && argc != 3 && !grid_mode && !window_mode) ||
+        (argc == 3 && (strcmp(argv[2], "--window") == 0 ||
+                       strcmp(argv[2], "--grid") == 0))) {
         fprintf(stderr,
-            "Usage: %s input.ssp [output.csv]\n",
-            argv[0]);
+            "Usage: %s input.ssp [output.csv]\n"
+            "       %s input.ssp --grid step output.grid.csv\n"
+            "       %s input.ssp --window left right step fwhm output.csv [guard]\n",
+            argv[0], argv[0], argv[0]);
 
         return EXIT_FAILURE;
     }
@@ -73,6 +333,40 @@ int main(int argc, char **argv)
     FILE *out = NULL;
 
     Level *levels = NULL;
+    SSFrequencyGrid grid = {0};
+
+    double grid_step = 0.0;
+
+    Window window = {0};
+    double guard = 100.0;
+    const char *output_path = window_mode ? argv[7] :
+        (grid_mode ? argv[4] : (argc == 3 ? argv[2] : NULL));
+
+    if (window_mode) {
+        if (parse_finite(argv[3], &window.left) != 0 ||
+            parse_finite(argv[4], &window.right) != 0 ||
+            parse_finite(argv[5], &grid_step) != 0 ||
+            parse_finite(argv[6], &window.fwhm) != 0 ||
+            (argc == 9 && parse_finite(argv[8], &guard) != 0)) {
+            fprintf(stderr, "Invalid local-window parameters\n");
+            return EXIT_FAILURE;
+        }
+    }
+
+    if (grid_mode) {
+        char *end;
+        errno = 0;
+
+        grid_step = strtod(argv[3], &end);
+
+        if (errno || end == argv[3] || *end ||
+            !isfinite(grid_step) ||
+            grid_step <= 0.0) {
+
+            fprintf(stderr, "Invalid grid step\n");
+            return EXIT_FAILURE;
+        }
+    }
 
     int result = EXIT_FAILURE;
     int output_created = 0;
@@ -175,6 +469,23 @@ int main(int argc, char **argv)
     if (dimension_sum != dimension)
         goto cleanup;
 
+    if (window_mode) {
+        if (init_window(&window, &grid, grid_step, guard) != 0)
+            goto cleanup;
+    } else if (grid_mode) {
+
+        double max_hz =
+            levels[level_count - 1].energy -
+            levels[0].energy;
+
+        if (ss_grid_init(
+                &grid, max_hz, grid_step) != 0) {
+
+            fprintf(stderr, "Cannot initialize grid\n");
+            goto cleanup;
+        }
+    }
+
     /* Optional CSV export. */
     if (argc == 3) {
 
@@ -221,6 +532,7 @@ int main(int argc, char **argv)
 
     Accumulator ac = {0};
     Accumulator dc = {0};
+    Accumulator ac_moment = {0};
 
     /* Read transitions in chunks. */
     while (processed < pair_count) {
@@ -261,10 +573,24 @@ int main(int argc, char **argv)
             if (!isfinite(frequency) || frequency < 0.0)
                 goto cleanup;
 
-            if (a == b)
+            if (a == b) {
                 add(&dc, strength);
-            else
+            } else {
                 add(&ac, strength);
+
+                if (grid_mode) {
+                    if (ss_grid_add(
+                            &grid, frequency,
+                            strength) != 0)
+                        goto cleanup;
+
+                    add(&ac_moment,
+                        frequency * strength);
+                } else if (window_mode) {
+                    if (window_add(&window, &grid, frequency, strength) != 0)
+                        goto cleanup;
+                }
+            }
 
             if (out && fprintf(out,
                 "%u,%u,%llu,%llu,"
@@ -290,6 +616,33 @@ int main(int argc, char **argv)
         !isfinite(dc.sum) ||
         !isfinite(ac.sum + dc.sum))
         goto cleanup;
+
+    if (window_mode) {
+        out = fopen(output_path, "wbx");
+        if (!out) {
+            perror(output_path);
+            goto cleanup;
+        }
+        output_created = 1;
+        if (write_window(out, &window, &grid, ac.sum) != 0)
+            goto cleanup;
+    } else if (grid_mode) {
+
+        out = fopen(output_path, "wbx");
+
+        if (!out) {
+            perror(output_path);
+            goto cleanup;
+        }
+
+        output_created = 1;
+
+        if (write_grid(
+                out, &grid, field, fwhm,
+                ac.sum, dc.sum,
+                ac_moment.sum) != 0)
+            goto cleanup;
+    }
 
     if (out) {
 
@@ -318,11 +671,12 @@ cleanup:
         fclose(out);
 
     free(levels);
+    ss_grid_free(&grid);
 
     if (result != EXIT_SUCCESS) {
 
         if (output_created)
-            remove(argv[2]);
+            remove(output_path);
 
         fprintf(stderr, "SSP VALIDATION FAILED\n");
     }
