@@ -8,6 +8,7 @@
 #include <QCloseEvent>
 #include <QTextCursor>
 #include <QtEndian>
+#include <cstring>
 #include <QSet>
 
 class MainWindow : public QMainWindow
@@ -1062,10 +1063,82 @@ int main(int argc, char *argv[])
             return;
         }
 
+        // Scan actual AC pairs once per job. Include every nonzero
+        // transition, even a weak satellite or a cancelled total line.
+        if (render->property("rangeJob").toString() != jobDir) {
+            auto scan = [](const QString &path, double &maximum) -> bool {
+                QFile f(path);
+                if (!f.open(QIODevice::ReadOnly)) return false;
+                QByteArray h = f.read(64);
+                if (h.size()!=64 || h.left(8)!=QByteArray("SSSPBIN\0",8))
+                    return false;
+                auto u32=[](const char *p) {
+                    return qFromLittleEndian<quint32>(reinterpret_cast<const uchar*>(p));
+                };
+                auto u64=[](const char *p) {
+                    return qFromLittleEndian<quint64>(reinterpret_cast<const uchar*>(p));
+                };
+                auto real=[&](const char *p) {
+                    quint64 bits=u64(p); double v;
+                    std::memcpy(&v,&bits,8); return v;
+                };
+                quint32 n=u32(h.constData()+16);
+                quint64 levels=u64(h.constData()+24), pairs=u64(h.constData()+32);
+                if (u32(h.constData()+8)!=1 || u32(h.constData()+12)!=64 ||
+                    u32(h.constData()+20)!=0 || n<1 || n>16 || !levels ||
+                    levels>(quint64(1)<<n) || pairs>levels*(levels+1)/2 ||
+                    quint64(f.size())!=64+16*(levels+pairs)) return false;
+                QByteArray table=f.read(qint64(16*levels));
+                if (quint64(table.size())!=16*levels) return false;
+                QVector<double> e;
+                for (quint64 i=0;i<levels;++i) {
+                    double v=real(table.constData()+16*i);
+                    if (!std::isfinite(v) || (!e.isEmpty() && v<=e.last()))
+                        return false;
+                    e.append(v);
+                }
+                while (pairs) {
+                    quint64 count=std::min(pairs,quint64(4096));
+                    QByteArray data=f.read(qint64(16*count));
+                    if (quint64(data.size())!=16*count) return false;
+                    for (quint64 i=0;i<count;++i) {
+                        const char *p=data.constData()+16*i;
+                        quint32 a=u32(p), b=u32(p+4);
+                        double strength=real(p+8);
+                        if (a>b || b>=levels || !std::isfinite(strength) ||
+                            strength<0) return false;
+                        if (a!=b && strength>0) {
+                            double freq=e[b]-e[a];
+                            if (!std::isfinite(freq)) return false;
+                            maximum=std::max(maximum,freq);
+                        }
+                    }
+                    pairs-=count;
+                }
+                return true;
+            };
+            QDir job(jobDir);
+            QString total=job.filePath("spectrum.ssp");
+            double maximum=0;
+            bool ok=scan(total,maximum);
+            for (int g=0; ok && g<groupCount; ++g)
+                ok=scan(total+QString(".g%1.ssp").arg(g),maximum);
+            if (ok && mixed && QFileInfo::exists(job.filePath("absent.ssp")))
+                ok=scan(job.filePath("absent.ssp"),maximum);
+            if (!ok) {
+                finishPreview("Cannot determine actual SSP frequency range",false);
+                return;
+            }
+            render->setProperty("rangeJob",jobDir);
+            render->setProperty("rangeMaximum",maximum);
+            runLog->appendPlainText(QString("Maximum nonzero AC frequency: %1 Hz")
+                .arg(maximum,0,'g',12));
+        }
+        span=render->property("rangeMaximum").toDouble();
         bool fullFits = std::isfinite(span) &&
                         step > 0 && (span + 10.0*fwhm)/step <= 1999990;
         // Mixtures and group spectra require identical absolute grids.
-        // For Full spectrum use the common Hamiltonian span bound, with
+        // For Full spectrum use the common nonzero AC range, with
         // the same guard and size limit as the local reader.
         double fullHi = std::max(step, span+step+10.0*fwhm);
         if ((mixed || grouped) && fullFits)
@@ -1391,7 +1464,7 @@ int main(int argc, char *argv[])
         {
             render->start(reader, {
                 QDir(jobDir).filePath("spectrum.ssp"),
-                "--grid", num(step), "grid.csv"
+                "--grid", num(step), "grid.csv", num(span)
             });
         }
     };
