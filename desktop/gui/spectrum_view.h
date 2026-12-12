@@ -6,12 +6,26 @@
 #include <QPainterPath>
 #include <cmath>
 #include <algorithm>
+#include <utility>
 
 class SpectrumView : public QLabel
 {
     QVector<QPointF> points;
     QColor curveColor{30,90,190};
     QString curveLabel = "NMR spectrum";
+
+    struct Component {
+        QVector<QPointF> data;
+        QString label;
+        QColor color;
+        bool visible = true;
+        double low = 0;
+        double high = 0;
+    };
+    QVector<Component> components; // groups followed by signed interference
+    bool totalVisible = true;
+    double totalPeak = 0;
+    double fullBottom = 0;
 
     double xmin = 0;
     double xmax = 1;
@@ -52,30 +66,32 @@ class SpectrumView : public QLabel
 
     void setYRange(double lo, double hi)
     {
+        double range = fullTop - fullBottom;
         double span = std::clamp(
-            hi-lo, fullTop*1e-8, fullTop*100);
+            hi-lo, range*1e-8, range*100);
 
-        ymin = std::max(0.0, lo);
+        ymin = components.isEmpty() ? std::max(0.0, lo) :
+            std::clamp(lo, fullBottom-100*range, fullTop+100*range);
         ymax = ymin + span;
         yZoomed = true;
 
         update();
     }
 
-    double intensityAt(double x) const
+    static double sampleAt(const QVector<QPointF> &data, double x)
     {
         auto it = std::lower_bound(
-            points.cbegin(), points.cend(), x,
+            data.cbegin(), data.cend(), x,
             [](const QPointF &v, double f)
             {
                 return v.x() < f;
             });
 
-        if (it == points.cbegin())
-            return points.first().y();
+        if (it == data.cbegin())
+            return data.first().y();
 
-        if (it == points.cend())
-            return points.last().y();
+        if (it == data.cend())
+            return data.last().y();
 
         const auto &a = *(it-1);
         const auto &b = *it;
@@ -83,6 +99,51 @@ class SpectrumView : public QLabel
         double t = (x-a.x())/(b.x()-a.x());
 
         return a.y()+t*(b.y()-a.y());
+    }
+
+    void updateFullY()
+    {
+        double lo = 0, hi = totalVisible ? totalPeak : 0;
+        for (const auto &c : components)
+            if (c.visible) {
+                lo = std::min(lo, c.low);
+                hi = std::max(hi, c.high);
+            }
+
+        fullBottom = lo*1.08;
+        fullTop = hi*1.08;
+        if (!(fullTop > fullBottom))
+            fullTop = 1.0;
+    }
+
+    static bool readCurve(const QString &path, double scale,
+                          QVector<QPointF> &data,
+                          double &peak,
+                          const QVector<QPointF> *reference = nullptr)
+    {
+        QFile file(path);
+        if (!file.open(QIODevice::ReadOnly | QIODevice::Text) ||
+            file.readLine().trimmed() != "frequency_hz,intensity")
+            return false;
+        peak = 0;
+        while (!file.atEnd()) {
+            const auto parts = file.readLine().trimmed().split(',');
+            if (parts.size() != 2)
+                return false;
+            bool okX, okY;
+            double x = parts[0].toDouble(&okX);
+            double y = parts[1].toDouble(&okY)*scale;
+            if (!okX || !okY || !std::isfinite(x) || !std::isfinite(y) ||
+                x < 0 || y < 0 ||
+                (!data.isEmpty() && x <= data.last().x()) ||
+                (reference && (data.size() >= reference->size() ||
+                               x != reference->at(data.size()).x())))
+                return false;
+            data.append(QPointF(x,y));
+            peak = std::max(peak,y);
+        }
+        return file.error() == QFileDevice::NoError && data.size() >= 2 &&
+               (!reference || data.size() == reference->size());
     }
 
     void setXRange(double lo, double hi)
@@ -145,7 +206,7 @@ public:
 
         xmin = points.first().x();
         xmax = points.last().x();
-        ymin = 0;
+        ymin = fullBottom;
         ymax = fullTop;
         yZoomed = false;
         cursorVisible = false;
@@ -158,6 +219,9 @@ public:
     void setText(const QString &text)
     {
         points.clear();
+        components.clear();
+        totalVisible = true;
+        totalPeak = 0;
         drag = None;
         cursorVisible = false;
 
@@ -173,80 +237,122 @@ public:
         return !points.isEmpty();
     }
 
+    // Index 0 is the total, then the groups, then interference.
+    bool isComponentVisible(int index) const
+    {
+        if (index == 0)
+            return totalVisible;
+        return index > 0 && index <= components.size() &&
+               components[index-1].visible;
+    }
+
+    void setComponentVisible(int index, bool visible)
+    {
+        if (index == 0)
+            totalVisible = visible;
+        else if (index > 0 && index <= components.size())
+            components[index-1].visible = visible;
+        else
+            return;
+        updateFullY();
+        if (!yZoomed) {
+            ymin = fullBottom;
+            ymax = fullTop;
+        }
+        update();
+    }
+
     bool loadCsv(const QString &path,
                  bool preserveZoom = false,
                  double intensityScale = 1.0)
     {
+        return loadGroupCsv(path, {}, {}, {}, preserveZoom, intensityScale);
+    }
+
+    // Read atomically: if any component/grid fails, retain the old plot.
+    // Every curve gets the same display normalization, including the
+    // signed difference. No per-component scaling or interpolation.
+    bool loadGroupCsv(const QString &path,
+                      const QStringList &groupPaths,
+                      const QStringList &labels,
+                      const QList<QColor> &colors,
+                      bool preserveZoom = false,
+                      double intensityScale = 1.0)
+    {
+        if (!std::isfinite(intensityScale) || intensityScale <= 0 ||
+            groupPaths.size() != labels.size() ||
+            groupPaths.size() != colors.size())
+            return false;
+
         bool keep = preserveZoom && hasSpectrum();
-
-        bool keepX = keep &&
-            (xmin > points.first().x() ||
-             xmax < points.last().x());
-
+        bool keepX = keep && (xmin > points.first().x() ||
+                              xmax < points.last().x());
         bool keepY = keep && yZoomed;
-
-        double oldXmin = xmin;
-        double oldXmax = xmax;
-        double oldYmin = ymin;
-        double oldYmax = ymax;
-
-        QFile file(path);
-
-        if (!file.open(
-            QIODevice::ReadOnly | QIODevice::Text))
-            return false;
-
-        if (file.readLine().trimmed() !=
-            "frequency_hz,intensity")
-            return false;
+        double oldXmin = xmin, oldXmax = xmax;
+        double oldYmin = ymin, oldYmax = ymax;
 
         QVector<QPointF> data;
         double peak = 0;
-
-        while (!file.atEnd())
-        {
-            auto line = file.readLine().trimmed();
-            auto parts = line.split(',');
-
-            if (parts.size() != 2)
-                return false;
-
-            bool okX, okY;
-
-            double x = parts[0].toDouble(&okX);
-            double y = parts[1].toDouble(&okY);
-            y *= intensityScale;
-
-            if (!okX || !okY ||
-                !std::isfinite(x) ||
-                !std::isfinite(y) ||
-                x < 0 || y < 0 ||
-                (!data.isEmpty() &&
-                 x <= data.last().x()))
-                return false;
-
-            data.append(QPointF(x,y));
-            peak = std::max(peak,y);
-        }
-
-        if (data.size() < 2)
+        if (!readCurve(path, intensityScale, data, peak))
             return false;
 
+        QVector<Component> next;
+        for (qsizetype g = 0; g < groupPaths.size(); ++g) {
+            Component c;
+            c.label = labels[g];
+            c.color = colors[g];
+            if (!readCurve(groupPaths[g], intensityScale, c.data,
+                           c.high, &data))
+                return false;
+            next.append(std::move(c));
+        }
+
+        if (!next.isEmpty()) {
+            Component cross;
+            cross.label = "Interference";
+            cross.color = QColor(145,45,165);
+            cross.data.reserve(data.size());
+            for (qsizetype i = 0; i < data.size(); ++i) {
+                long double value = data[i].y();
+                for (const auto &c : next)
+                    value -= c.data[i].y();
+                double y = static_cast<double>(value);
+                if (!std::isfinite(y))
+                    return false;
+                cross.data.append(QPointF(data[i].x(), y));
+                cross.low = std::min(cross.low,y);
+                cross.high = std::max(cross.high,y);
+            }
+            next.append(std::move(cross));
+        }
+
+        bool sameChannels = !next.isEmpty() &&
+                            next.size() == components.size();
+        if (sameChannels)
+            for (qsizetype i = 0; i < next.size(); ++i)
+                if (next[i].label != components[i].label)
+                    sameChannels = false;
+
+        if (sameChannels) {
+            for (qsizetype i = 0; i < next.size(); ++i)
+                next[i].visible = components[i].visible;
+        } else {
+            totalVisible = true;
+        }
+
         points.swap(data);
-        fullTop = peak > 0 ? peak*1.08 : 1.0;
+        components.swap(next);
+        totalPeak = peak;
+        updateFullY();
 
         QLabel::setText(QString());
-
         resetButton->show();
         resetZoom();
 
-        if (keepX &&
-            oldXmax > points.first().x() &&
-            oldXmin < points.last().x())
+        if (keepX && oldXmax > points.first().x() &&
+                     oldXmin < points.last().x())
             setXRange(oldXmin, oldXmax);
-
-        if (keepY)
-        {
+        if (keepY) {
             ymin = oldYmin;
             ymax = oldYmax;
             yZoomed = true;
@@ -491,6 +597,12 @@ protected:
                 QString::number(ymin+(ymax-ymin)*t,'g',6));
         }
 
+        if (ymin < 0 && ymax > 0) {
+            double y = map(QPointF(xmin,0)).y();
+            p.setPen(QPen(QColor(150,150,150),1,Qt::DashLine));
+            p.drawLine(QPointF(r.left(),y),QPointF(r.right(),y));
+        }
+
         p.setPen(Qt::black);
         p.drawRect(r);
 
@@ -505,9 +617,18 @@ protected:
         {
             double f = frequencyAt(cursorPos.x());
 
-            info = curveLabel + QString(" | %1 Hz | I: %2")
-                .arg(f,0,'f',std::max(3,decimals))
-                .arg(intensityAt(f),0,'g',6);
+            info = QString("%1 Hz").arg(f,0,'f',std::max(3,decimals));
+            if (totalVisible)
+                info += QString(" | %1: %2")
+                    .arg(components.isEmpty() ? QString("I") : QString("Total"))
+                    .arg(sampleAt(points,f),0,'g',6);
+            else
+                for (const auto &c : components)
+                    if (c.visible) {
+                        info += QString(" | %1: %2")
+                            .arg(c.label).arg(sampleAt(c.data,f),0,'g',6);
+                        break;
+                    }
         }
 
         p.drawText(
@@ -516,133 +637,144 @@ protected:
             Qt::AlignLeft | Qt::AlignVCenter,
             info);
 
-        // Select visible spectrum samples.
-        auto first = std::lower_bound(
-            points.cbegin(),points.cend(),xmin,
-            [](const QPointF &v,double x)
-            {
-                return v.x() < x;
-            });
-
-        auto last = std::upper_bound(
-            first,points.cend(),xmax,
-            [](double x,const QPointF &v)
-            {
-                return x < v.x();
-            });
-
-        QPolygonF samples;
-
-        samples.append(
-            QPointF(xmin,intensityAt(xmin)));
-
-        int bins = std::max(1,int(r.width()));
-
-        if (last-first <= 2*bins)
-        {
-            // At high zoom draw original samples.
-            for (auto it=first; it!=last; ++it)
-                samples.append(*it);
-        }
-        else
-        {
-            // Preserve minimum and maximum per pixel.
-            auto pixel = [&](const QPointF &v)
-            {
-                return std::clamp(
-                    int(bins*(v.x()-xmin)/span),
-                    0,bins-1);
-            };
-
-            auto it = first;
-
-            while (it != last)
-            {
-                auto begin = it;
-                auto low = it;
-                auto high = it;
-
-                int bin = pixel(*it);
-
-                ++it;
-
-                while (it != last &&
-                       pixel(*it) == bin)
-                {
-                    if (it->y() < low->y())
-                        low = it;
-
-                    if (it->y() > high->y())
-                        high = it;
-
-                    ++it;
-                }
-
-                samples.append(*begin);
-                samples.append(*std::min(low,high));
-                samples.append(*std::max(low,high));
-                samples.append(*(it-1));
-            }
-        }
-
-        samples.append(
-            QPointF(xmax,intensityAt(xmax)));
-
-
-        QPainterPath curve;
-        bool connected = false;
-
-        for (qsizetype i=1; i<samples.size(); ++i)
-        {
-            QPointF a = samples[i-1];
-            QPointF b = samples[i];
-
-            if ((a.y()>ymax && b.y()>ymax) ||
-                (a.y()<ymin && b.y()<ymin))
-            {
-                connected = false;
-                continue;
-            }
-
-            bool aInside =
-                a.y()>=ymin && a.y()<=ymax;
-
-            bool bInside =
-                b.y()>=ymin && b.y()<=ymax;
-
-            auto trim = [&](QPointF &v,
-                            const QPointF &other)
-            {
-                if (v.y()<ymin || v.y()>ymax)
-                {
-                    double limit =
-                        std::clamp(v.y(),ymin,ymax);
-
-                    double t =
-                        (limit-v.y())/
-                        (other.y()-v.y());
-
-                    v = QPointF(
-                        v.x()+t*(other.x()-v.x()),
-                        limit);
-                }
-            };
-
-            trim(a,b);
-            trim(b,a);
-
-            if (!connected || !aInside)
-                curve.moveTo(map(a));
-
-            curve.lineTo(map(b));
-            connected = bInside;
-        }
-
         p.save();
         p.setClipRect(r);
 
-        p.setPen(QPen(curveColor,1.5));
-        p.drawPath(curve);
+        auto drawCurve = [&](const QVector<QPointF> &data,
+                             const QColor &color, double lineWidth)
+        {
+            // Select visible spectrum samples.
+            auto first = std::lower_bound(
+                data.cbegin(),data.cend(),xmin,
+                [](const QPointF &v,double x)
+                {
+                    return v.x() < x;
+                });
+
+            auto last = std::upper_bound(
+                first,data.cend(),xmax,
+                [](double x,const QPointF &v)
+                {
+                    return x < v.x();
+                });
+
+            QPolygonF samples;
+
+            samples.append(
+                QPointF(xmin,sampleAt(data,xmin)));
+
+            int bins = std::max(1,int(r.width()));
+
+            if (last-first <= 2*bins)
+            {
+                // At high zoom draw original samples.
+                for (auto it=first; it!=last; ++it)
+                    samples.append(*it);
+            }
+            else
+            {
+                // Preserve minimum and maximum per pixel.
+                auto pixel = [&](const QPointF &v)
+                {
+                    return std::clamp(
+                        int(bins*(v.x()-xmin)/span),
+                        0,bins-1);
+                };
+
+                auto it = first;
+
+                while (it != last)
+                {
+                    auto begin = it;
+                    auto low = it;
+                    auto high = it;
+
+                    int bin = pixel(*it);
+
+                    ++it;
+
+                    while (it != last &&
+                           pixel(*it) == bin)
+                    {
+                        if (it->y() < low->y())
+                            low = it;
+
+                        if (it->y() > high->y())
+                            high = it;
+
+                        ++it;
+                    }
+
+                    samples.append(*begin);
+                    samples.append(*std::min(low,high));
+                    samples.append(*std::max(low,high));
+                    samples.append(*(it-1));
+                }
+            }
+
+            samples.append(
+                QPointF(xmax,sampleAt(data,xmax)));
+
+
+            QPainterPath curve;
+            bool connected = false;
+
+            for (qsizetype i=1; i<samples.size(); ++i)
+            {
+                QPointF a = samples[i-1];
+                QPointF b = samples[i];
+
+                if ((a.y()>ymax && b.y()>ymax) ||
+                    (a.y()<ymin && b.y()<ymin))
+                {
+                    connected = false;
+                    continue;
+                }
+
+                bool aInside =
+                    a.y()>=ymin && a.y()<=ymax;
+
+                bool bInside =
+                    b.y()>=ymin && b.y()<=ymax;
+
+                auto trim = [&](QPointF &v,
+                                const QPointF &other)
+                {
+                    if (v.y()<ymin || v.y()>ymax)
+                    {
+                        double limit =
+                            std::clamp(v.y(),ymin,ymax);
+
+                        double t =
+                            (limit-v.y())/
+                            (other.y()-v.y());
+
+                        v = QPointF(
+                            v.x()+t*(other.x()-v.x()),
+                            limit);
+                    }
+                };
+
+                trim(a,b);
+                trim(b,a);
+
+                if (!connected || !aInside)
+                    curve.moveTo(map(a));
+
+                curve.lineTo(map(b));
+                connected = bInside;
+            }
+
+            p.setPen(QPen(color,lineWidth));
+            p.drawPath(curve);
+        };
+
+        for (const auto &c : components)
+            if (c.visible)
+                drawCurve(c.data,c.color,1.5);
+
+        if (totalVisible)
+            drawCurve(points,curveColor,components.isEmpty() ? 1.5 : 1.8);
 
         if (cursorVisible && drag == None)
         {
