@@ -191,19 +191,125 @@ static int strength_matches(double actual, double expected)
                1e-10 * fmax(1.0, fabs(expected));
 }
 
+/*
+ * Optional group partition: exactly one ID per spin, comma-separated,
+ * contiguous IDs starting at zero. The Hamiltonian is never changed.
+ */
+static int parse_groups(const char *text, unsigned n,
+                        unsigned *ids, unsigned *count)
+{
+    unsigned seen = 0;
+    unsigned max_id = 0;
+    const char *p = text;
+
+    for (unsigned i = 0; i < n; i++) {
+        unsigned id = 0;
+        if (*p < '0' || *p > '9')
+            return -1;
+        do {
+            id = 10u * id + (unsigned)(*p - '0');
+            if (id >= n)
+                return -1;
+            p++;
+        } while (*p >= '0' && *p <= '9');
+
+        ids[i] = id;
+        seen |= 1u << id;
+        if (id > max_id)
+            max_id = id;
+
+        if (i + 1 < n) {
+            if (*p != ',')
+                return -1;
+            p++;
+        }
+    }
+
+    if (*p != '\0' || seen != ((1u << (max_id + 1)) - 1u))
+        return -1;
+    *count = max_id + 1;
+    return 0;
+}
+
+/*
+ * Export one nonnegative component using the same eigenvectors,
+ * energy-level table, tiled observer and bounded run store as the
+ * total spectrum. The caller owns the output file. Keep only one
+ * group's run store in memory/on temporary disk at any time.
+ */
+static int export_group(FILE *file, const char *path,
+                        const SSSet *input, const SSBasis *basis,
+                        const SSEigenBlock *blocks,
+                        const SSEnergyLevels *levels,
+                        const double *weights, size_t capacity,
+                        SSSpectrumStats *stats)
+{
+    char prefix[1024];
+    int len = snprintf(prefix, sizeof(prefix), "%s.run", path);
+    if (len < 0 || (size_t)len >= sizeof(prefix))
+        return -1;
+
+    SSRunStore *store = ss_runs_open(prefix, capacity);
+    if (!store)
+        return -1;
+
+    int result = -1;
+    CSVWriter writer = {0};
+    writer.file = file;
+    writer.levels = levels;
+    writer.binary = 1;
+
+    if (ss_spectrum_walk(basis, blocks, levels, weights,
+                         TILE_COLS, ss_runs_sink, store, stats) != 0 ||
+        !strength_matches(stats->total_strength,
+                          stats->expected_strength))
+        goto cleanup;
+
+    if (ss_binary_begin(&writer.binary_writer, file,
+                        input->model.nspins, input->model.field_mt,
+                        input->fwhm_hz, levels) != 0 ||
+        ss_runs_merge(store, write_entry, &writer) != 0 ||
+        !strength_matches(writer.ac.sum, stats->ac_strength) ||
+        !strength_matches(writer.dc.sum, stats->dc_strength) ||
+        !strength_matches(writer.ac.sum + writer.dc.sum,
+                          stats->expected_strength) ||
+        ss_binary_finish(&writer.binary_writer) != 0)
+        goto cleanup;
+
+    printf("  AC strength: %.15g\n", stats->ac_strength);
+    printf("  DC strength: %.15g\n", stats->dc_strength);
+    printf("  Total strength: %.15g\n", stats->total_strength);
+    printf("  Expected strength: %.15g\n", stats->expected_strength);
+    printf("  Exported energy pairs: %zu\n", writer.line_count);
+    printf("  Disk runs: %zu\n", ss_runs_count(store));
+    printf("  Output: %s\n", path);
+    puts("  Group sum and export rules: PASSED");
+    fflush(stdout);
+    result = 0;
+
+cleanup:
+    ss_runs_free(store);
+    return result;
+}
+
 int main(int argc, char **argv)
 {
     setlocale(LC_NUMERIC, "C");
 
+    const int grouped =
+        argc == 6 && strcmp(argv[3], "--binary") == 0 &&
+        strcmp(argv[4], "--groups") == 0;
+
     const int binary =
-        argc == 4 && strcmp(argv[3], "--binary") == 0;
+        grouped || (argc == 4 && strcmp(argv[3], "--binary") == 0);
 
     if (argc != 3 && !binary) {
 
         fprintf(stderr,
             "Usage: %s input.set output.csv\n"
-            "       %s input.set output.ssp --binary\n",
-            argv[0], argv[0]);
+            "       %s input.set output.ssp --binary\n"
+            "       %s input.set output.ssp --binary --groups 0,0,1\n",
+            argv[0], argv[0], argv[0]);
 
         return EXIT_FAILURE;
     }
@@ -225,6 +331,14 @@ int main(int argc, char **argv)
     FILE *csv = NULL;
     int csv_created = 0;
 
+    unsigned group_ids[SS_MAX_SPINS] = {0};
+    unsigned group_count = 0;
+    FILE *group_files[SS_MAX_SPINS] = {0};
+    int group_created[SS_MAX_SPINS] = {0};
+    char group_paths[SS_MAX_SPINS][1024];
+    Accumulator group_ac = {0};
+    Accumulator group_dc = {0};
+
     char error[1024];
     char prefix[1024];
 
@@ -244,6 +358,13 @@ int main(int argc, char **argv)
     }
 
     const SSModel *m = &input.model;
+
+    if (grouped &&
+        parse_groups(argv[5], m->nspins, group_ids, &group_count) != 0) {
+        fprintf(stderr, "Invalid group partition: provide one ID per spin, "
+                        "comma-separated, contiguous from zero.\n");
+        goto cleanup;
+    }
 
     if (ss_basis_init(&basis, m->nspins) != 0)
         goto cleanup;
@@ -282,6 +403,23 @@ int main(int argc, char **argv)
     }
 
     csv_created = 1;
+
+    /* Reserve every output before diagonalization. Never overwrite. */
+    for (unsigned g = 0; g < group_count; g++) {
+        int len = snprintf(group_paths[g], sizeof(group_paths[g]),
+                           "%s.g%u.ssp", argv[2], g);
+        if (len < 0 || (size_t)len + sizeof(".run") >
+                       sizeof(group_paths[g])) {
+            fprintf(stderr, "Group output path too long\n");
+            goto cleanup;
+        }
+        group_files[g] = fopen(group_paths[g], "wbx");
+        if (!group_files[g]) {
+            perror(group_paths[g]);
+            goto cleanup;
+        }
+        group_created[g] = 1;
+    }
 
     printf("SpinSpec Desktop - development build\n\n");
 
@@ -355,6 +493,40 @@ int main(int argc, char **argv)
     if (ss_observer_weights(m, weights) != 0)
         goto cleanup;
 
+    if (grouped) {
+        printf("Observer groups: %u\n", group_count);
+        printf("Group IDs:");
+        for (unsigned i = 0; i < m->nspins; i++)
+            printf(" %u", group_ids[i]);
+        putchar('\n');
+
+        for (unsigned g = 0; g < group_count; g++) {
+            double masked[SS_MAX_SPINS] = {0};
+            SSSpectrumStats component = {0};
+
+            for (unsigned i = 0; i < m->nspins; i++)
+                if (group_ids[i] == g)
+                    masked[i] = weights[i];
+
+            printf("\nCalculating observer group %u...\n", g);
+            fflush(stdout);
+            if (export_group(group_files[g], group_paths[g],
+                             &input, &basis, blocks, &levels,
+                             masked, capacity, &component) != 0) {
+                fprintf(stderr, "Group %u calculation or export failed\n", g);
+                goto cleanup;
+            }
+
+            int close_status = fclose(group_files[g]);
+            group_files[g] = NULL;
+            if (close_status != 0)
+                goto cleanup;
+
+            add(&group_ac, component.ac_strength);
+            add(&group_dc, component.dc_strength);
+        }
+    }
+
     store = ss_runs_open(prefix, capacity);
 
     if (!store) {
@@ -406,6 +578,23 @@ int main(int argc, char **argv)
     }
 
     puts("Sum rule: PASSED");
+
+    if (grouped) {
+        double interference_ac = stats.ac_strength - group_ac.sum;
+        double interference_dc = stats.dc_strength - group_dc.sum;
+
+        printf("Interference AC: %.15g\n", interference_ac);
+        printf("Interference DC: %.15g\n", interference_dc);
+        printf("Interference total: %.15g\n",
+               interference_ac + interference_dc);
+
+        if (!strength_matches(group_ac.sum + group_dc.sum,
+                              stats.expected_strength)) {
+            fprintf(stderr, "Group partition sum rule FAILED\n");
+            goto cleanup;
+        }
+        puts("Group partition sum rule (AC+DC): PASSED");
+    }
 
     /* Free all eigenvectors before merging disk runs. */
     for (unsigned k = 0; k <= m->nspins; k++)
@@ -510,6 +699,14 @@ cleanup:
     if (result != EXIT_SUCCESS && csv_created)
         if (remove(argv[2]) != 0)
             perror(argv[2]);
+
+    for (unsigned g = 0; g < group_count; g++) {
+        if (group_files[g])
+            fclose(group_files[g]);
+        if (result != EXIT_SUCCESS && group_created[g])
+            if (remove(group_paths[g]) != 0)
+                perror(group_paths[g]);
+    }
 
     ss_runs_free(store);
 
