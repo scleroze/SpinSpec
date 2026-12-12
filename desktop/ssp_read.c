@@ -312,7 +312,7 @@ int main(int argc, char **argv)
     setlocale(LC_NUMERIC, "C");
 
     int grid_mode =
-        argc == 5 && strcmp(argv[2], "--grid") == 0;
+        (argc == 5 || argc == 6) && strcmp(argv[2], "--grid") == 0;
 
     int window_mode = (argc == 8 || argc == 9) &&
                       strcmp(argv[2], "--window") == 0;
@@ -322,7 +322,7 @@ int main(int argc, char **argv)
                        strcmp(argv[2], "--grid") == 0))) {
         fprintf(stderr,
             "Usage: %s input.ssp [output.csv]\n"
-            "       %s input.ssp --grid step output.grid.csv\n"
+            "       %s input.ssp --grid step output.grid.csv [max_hz]\n"
             "       %s input.ssp --window left right step fwhm output.csv [guard]\n",
             argv[0], argv[0], argv[0]);
 
@@ -336,6 +336,7 @@ int main(int argc, char **argv)
     SSFrequencyGrid grid = {0};
 
     double grid_step = 0.0;
+    double grid_max_requested = -1.0;
 
     Window window = {0};
     double guard = 100.0;
@@ -364,6 +365,12 @@ int main(int argc, char **argv)
             grid_step <= 0.0) {
 
             fprintf(stderr, "Invalid grid step\n");
+            return EXIT_FAILURE;
+        }
+        if (argc == 6 &&
+            (parse_finite(argv[5], &grid_max_requested) != 0 ||
+             grid_max_requested < 0.0)) {
+            fprintf(stderr, "Invalid requested grid maximum\n");
             return EXIT_FAILURE;
         }
     }
@@ -474,9 +481,12 @@ int main(int argc, char **argv)
             goto cleanup;
     } else if (grid_mode) {
 
-        double max_hz =
-            levels[level_count - 1].energy -
-            levels[0].energy;
+        /* A caller may supply the maximum frequency of actual nonzero
+         * AC transitions. Validate every pair below: a positive-strength
+         * transition beyond this bound is an error, never dropped. */
+        double max_hz = grid_max_requested >= 0.0 ?
+            grid_max_requested :
+            levels[level_count - 1].energy - levels[0].energy;
 
         if (ss_grid_init(
                 &grid, max_hz, grid_step) != 0) {
@@ -579,10 +589,11 @@ int main(int argc, char **argv)
                 add(&ac, strength);
 
                 if (grid_mode) {
-                    if (ss_grid_add(
-                            &grid, frequency,
-                            strength) != 0)
+                    if (strength > 0.0 &&
+                        ss_grid_add(&grid, frequency, strength) != 0) {
+                        fprintf(stderr, "Nonzero transition outside grid or grid accumulation failed\n");
                         goto cleanup;
+                    }
 
                     add(&ac_moment,
                         frequency * strength);
