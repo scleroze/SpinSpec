@@ -40,6 +40,8 @@ class SpectrumView : public QLabel
 
     QPointF dragStart, dragEnd, cursorPos;
     double panMin = 0, panMax = 1;
+    double panYmin = 0, panYmax = 1;
+    bool panYWasZoomed = false;
     bool windowPanEnabled = false;
     std::function<void(double,double)> windowPanHandler;
     bool cursorVisible = false;
@@ -73,9 +75,13 @@ class SpectrumView : public QLabel
         double span = std::clamp(
             hi-lo, range*1e-8, range*100);
 
-        ymin = components.isEmpty() ? std::max(0.0, lo) :
-            std::clamp(lo, fullBottom-100*range, fullTop+100*range);
-        ymax = ymin + span;
+        // The viewport may extend below zero even when the spectrum
+        // itself is nonnegative. Keep vertical zoom anchored to the cursor.
+        const double top = lo+span;
+        if (!std::isfinite(lo) || !std::isfinite(top) || top <= lo)
+            return;
+        ymin = lo;
+        ymax = top;
         yZoomed = true;
 
         update();
@@ -179,24 +185,46 @@ class SpectrumView : public QLabel
 
     // In a local window allow live panning beyond the cached samples.
     // Outside samples are not extrapolated; request a new window on release.
-    void panTo(double px)
+    void panTo(const QPointF &position)
     {
-        double pixels = plotRect().width();
-        double span = panMax-panMin;
-        if (!(pixels > 0 && span > 0))
+        const QRectF r = plotRect();
+        const double span = panMax-panMin;
+        const double ySpan = panYmax-panYmin;
+        if (!(r.width() > 0 && r.height() > 0 &&
+              span > 0 && ySpan > 0))
             return;
-        double lo = panMin-(px-dragStart.x())*span/pixels;
+
+        // Use the original ranges throughout the drag to avoid cumulative
+        // rounding and preserve the exact magnification of both axes.
+        // A small dead zone prevents accidental cross-axis motion.
+        const double dx = position.x()-dragStart.x();
+        const double dy = position.y()-dragStart.y();
+        const double xOffset = std::abs(dx) > 2 ? -dx*span/r.width() : 0;
+        const double yOffset = std::abs(dy) > 2 ? dy*ySpan/r.height() : 0;
+        double lo = panMin+xOffset;
+
         if (windowPanEnabled && windowPanHandler) {
             lo = std::max(0.0,lo);
             double hi = lo+span;
             if (std::isfinite(lo) && std::isfinite(hi) && hi > lo) {
                 xmin = lo;
                 xmax = hi;
-                update();
             }
         } else {
             setXRange(lo,lo+span);
         }
+
+        // Positive screen displacement moves the curves downward.
+        // Negative Y limits are display coordinates, not negative
+        // spectral strengths. No spectrum processing is required.
+        const double bottom = panYmin+yOffset;
+        const double top = panYmax+yOffset;
+        if (std::isfinite(bottom) && std::isfinite(top) && top > bottom) {
+            ymin = bottom;
+            ymax = top;
+            yZoomed = panYWasZoomed || bottom != panYmin || top != panYmax;
+        }
+        update();
     }
 
     bool beyondSamples() const
@@ -239,8 +267,8 @@ public:
     {
         windowPanEnabled = enabled;
         setToolTip(enabled ?
-            "Right-drag: move the frequency window. Release to render newly exposed frequencies." :
-            "Right-drag: pan within the spectrum after zooming in.");
+            "Right-drag: pan frequency and intensity. Release to render newly exposed frequencies." :
+            "Right-drag: pan both axes (horizontal movement after zooming in).");
     }
 
     void resetZoom()
@@ -495,6 +523,9 @@ protected:
 
             panMin = xmin;
             panMax = xmax;
+            panYmin = ymin;
+            panYmax = ymax;
+            panYWasZoomed = yZoomed;
 
             setCursor(Qt::ClosedHandCursor);
         }
@@ -516,7 +547,7 @@ protected:
         dragEnd = cursorPos;
 
         if (drag == Pan)
-            panTo(dragEnd.x());
+            panTo(dragEnd);
 
         update();
     }
@@ -526,7 +557,7 @@ protected:
         bool requestWindow = false;
         double requestedLo = 0, requestedHi = 0;
         if (drag == Pan && event->button() == Qt::RightButton) {
-            panTo(event->position().x());
+            panTo(event->position());
             if (windowPanEnabled && windowPanHandler && beyondSamples()) {
                 requestWindow = std::abs(event->position().x()-dragStart.x()) > 2;
                 requestedLo = xmin;
