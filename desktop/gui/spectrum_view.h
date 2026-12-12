@@ -7,6 +7,7 @@
 #include <cmath>
 #include <algorithm>
 #include <utility>
+#include <functional>
 
 class SpectrumView : public QLabel
 {
@@ -39,6 +40,8 @@ class SpectrumView : public QLabel
 
     QPointF dragStart, dragEnd, cursorPos;
     double panMin = 0, panMax = 1;
+    bool windowPanEnabled = false;
+    std::function<void(double,double)> windowPanHandler;
     bool cursorVisible = false;
 
     QToolButton *resetButton;
@@ -174,6 +177,34 @@ class SpectrumView : public QLabel
         update();
     }
 
+    // In a local window allow live panning beyond the cached samples.
+    // Outside samples are not extrapolated; request a new window on release.
+    void panTo(double px)
+    {
+        double pixels = plotRect().width();
+        double span = panMax-panMin;
+        if (!(pixels > 0 && span > 0))
+            return;
+        double lo = panMin-(px-dragStart.x())*span/pixels;
+        if (windowPanEnabled && windowPanHandler) {
+            lo = std::max(0.0,lo);
+            double hi = lo+span;
+            if (std::isfinite(lo) && std::isfinite(hi) && hi > lo) {
+                xmin = lo;
+                xmax = hi;
+                update();
+            }
+        } else {
+            setXRange(lo,lo+span);
+        }
+    }
+
+    bool beyondSamples() const
+    {
+        return !points.isEmpty() &&
+               (xmin < points.first().x() || xmax > points.last().x());
+    }
+
 public:
     explicit SpectrumView(
         const QString &text,
@@ -199,6 +230,19 @@ public:
         update();
     }
 
+    void setWindowPanHandler(std::function<void(double,double)> handler)
+    {
+        windowPanHandler = std::move(handler);
+    }
+
+    void setWindowPanEnabled(bool enabled)
+    {
+        windowPanEnabled = enabled;
+        setToolTip(enabled ?
+            "Right-drag: move the frequency window. Release to render newly exposed frequencies." :
+            "Right-drag: pan within the spectrum after zooming in.");
+    }
+
     void resetZoom()
     {
         if (points.isEmpty())
@@ -220,6 +264,7 @@ public:
     {
         points.clear();
         components.clear();
+        setWindowPanEnabled(false);
         totalVisible = true;
         totalPeak = 0;
         drag = None;
@@ -264,9 +309,10 @@ public:
 
     bool loadCsv(const QString &path,
                  bool preserveZoom = false,
-                 double intensityScale = 1.0)
+                 double intensityScale = 1.0,
+                 bool preserveY = false)
     {
-        return loadGroupCsv(path, {}, {}, {}, preserveZoom, intensityScale);
+        return loadGroupCsv(path, {}, {}, {}, preserveZoom, intensityScale, preserveY);
     }
 
     // Read atomically: if any component/grid fails, retain the old plot.
@@ -277,7 +323,8 @@ public:
                       const QStringList &labels,
                       const QList<QColor> &colors,
                       bool preserveZoom = false,
-                      double intensityScale = 1.0)
+                      double intensityScale = 1.0,
+                      bool preserveY = false)
     {
         if (!std::isfinite(intensityScale) || intensityScale <= 0 ||
             groupPaths.size() != labels.size() ||
@@ -287,7 +334,7 @@ public:
         bool keep = preserveZoom && hasSpectrum();
         bool keepX = keep && (xmin > points.first().x() ||
                               xmax < points.last().x());
-        bool keepY = keep && yZoomed;
+        bool keepY = (keep || (preserveY && hasSpectrum())) && yZoomed;
         double oldXmin = xmin, oldXmax = xmax;
         double oldYmin = ymin, oldYmax = ymax;
 
@@ -469,19 +516,28 @@ protected:
         dragEnd = cursorPos;
 
         if (drag == Pan)
-        {
-            double dx =
-                (dragEnd.x()-dragStart.x())
-                *(panMax-panMin)/r.width();
-
-            setXRange(panMin-dx,panMax-dx);
-        }
+            panTo(dragEnd.x());
 
         update();
     }
 
     void mouseReleaseEvent(QMouseEvent *event) override
     {
+        bool requestWindow = false;
+        double requestedLo = 0, requestedHi = 0;
+        if (drag == Pan && event->button() == Qt::RightButton) {
+            panTo(event->position().x());
+            if (windowPanEnabled && windowPanHandler && beyondSamples()) {
+                requestWindow = std::abs(event->position().x()-dragStart.x()) > 2;
+                requestedLo = xmin;
+                requestedHi = xmax;
+                // Keep the previous valid view while the asynchronous
+                // renderer runs, or if the request cannot be accepted.
+                xmin = panMin;
+                xmax = panMax;
+            }
+        }
+
         if (drag == Zoom &&
             event->button() == Qt::LeftButton)
         {
@@ -515,6 +571,8 @@ protected:
         drag = None;
         unsetCursor();
         update();
+        if (requestWindow)
+            windowPanHandler(requestedLo,requestedHi);
     }
 
     void mouseDoubleClickEvent(
@@ -613,12 +671,18 @@ protected:
 
         QString info = curveLabel;
 
-        if (cursorVisible)
+        if (drag == Pan && beyondSamples())
+            info = QString("Release to render %1 - %2 Hz")
+                .arg(xmin,0,'f',std::max(3,decimals))
+                .arg(xmax,0,'f',std::max(3,decimals));
+        else if (cursorVisible)
         {
             double f = frequencyAt(cursorPos.x());
 
             info = QString("%1 Hz").arg(f,0,'f',std::max(3,decimals));
-            if (totalVisible)
+            if (f < points.first().x() || f > points.last().x())
+                info += " | Outside loaded window";
+            else if (totalVisible)
                 info += QString(" | %1: %2")
                     .arg(components.isEmpty() ? QString("I") : QString("Total"))
                     .arg(sampleAt(points,f),0,'g',6);
@@ -640,19 +704,39 @@ protected:
         p.save();
         p.setClipRect(r);
 
+        // Grey areas are not yet rendered. Do not invent constant
+        // continuations of the Lorentzian tails beyond the loaded grid.
+        if (xmin < points.first().x()) {
+            double edge = std::clamp(map(QPointF(points.first().x(),0)).x(),
+                                     r.left(),r.right());
+            p.fillRect(QRectF(r.left(),r.top(),edge-r.left(),r.height()),
+                       QColor(230,230,230,150));
+        }
+        if (xmax > points.last().x()) {
+            double edge = std::clamp(map(QPointF(points.last().x(),0)).x(),
+                                     r.left(),r.right());
+            p.fillRect(QRectF(edge,r.top(),r.right()-edge,r.height()),
+                       QColor(230,230,230,150));
+        }
+
         auto drawCurve = [&](const QVector<QPointF> &data,
                              const QColor &color, double lineWidth)
         {
-            // Select visible spectrum samples.
+            // Draw only the intersection with the calculated grid.
+            const double left = std::max(xmin,data.first().x());
+            const double right = std::min(xmax,data.last().x());
+            if (!(right > left))
+                return;
+
             auto first = std::lower_bound(
-                data.cbegin(),data.cend(),xmin,
+                data.cbegin(),data.cend(),left,
                 [](const QPointF &v,double x)
                 {
                     return v.x() < x;
                 });
 
             auto last = std::upper_bound(
-                first,data.cend(),xmax,
+                first,data.cend(),right,
                 [](double x,const QPointF &v)
                 {
                     return x < v.x();
@@ -661,7 +745,7 @@ protected:
             QPolygonF samples;
 
             samples.append(
-                QPointF(xmin,sampleAt(data,xmin)));
+                QPointF(left,sampleAt(data,left)));
 
             int bins = std::max(1,int(r.width()));
 
@@ -713,7 +797,7 @@ protected:
             }
 
             samples.append(
-                QPointF(xmax,sampleAt(data,xmax)));
+                QPointF(right,sampleAt(data,right)));
 
 
             QPainterPath curve;
