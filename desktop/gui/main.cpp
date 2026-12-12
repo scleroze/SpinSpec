@@ -928,7 +928,8 @@ int main(int argc, char *argv[])
                 render->start(tool, {
                     "grid.csv",
                     render->property("fwhm").toString(),
-                    "spectrum.csv"
+                    "spectrum.csv",
+                    "--right-margin"
                 });
 
                 return;
@@ -1062,11 +1063,11 @@ int main(int argc, char *argv[])
         }
 
         bool fullFits = std::isfinite(span) &&
-                        step > 0 && span/step <= 1999990;
+                        step > 0 && (span + 10.0*fwhm)/step <= 1999990;
         // Mixtures and group spectra require identical absolute grids.
         // For Full spectrum use the common Hamiltonian span bound, with
         // the same guard and size limit as the local reader.
-        double fullHi = std::max(step, span+step);
+        double fullHi = std::max(step, span+step+10.0*fwhm);
         if ((mixed || grouped) && fullFits)
         {
             double intervals = std::ceil(fullHi/step);
@@ -1383,7 +1384,8 @@ int main(int argc, char *argv[])
         else if (reuseGrid)
         {
             runLog->appendPlainText("Reusing existing frequency grid");
-            render->start(broadener, {oldGrid, num(fwhm), "spectrum.csv"});
+            render->start(broadener, {oldGrid, num(fwhm), "spectrum.csv",
+                                      "--right-margin"});
         }
         else
         {
