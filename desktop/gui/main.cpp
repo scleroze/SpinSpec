@@ -7,6 +7,8 @@
 #include <QTemporaryDir>
 #include <QCloseEvent>
 #include <QTextCursor>
+#include <QtEndian>
+#include <QSet>
 
 class MainWindow : public QMainWindow
 {
@@ -85,6 +87,19 @@ int main(int argc, char *argv[])
         "Deuterium is neglected. Natural nitrogen is not supported. "
         "Changing mode requires a new calculation.");
     form->addRow("Isotope composition:", composition);
+
+    auto *groupResolved = new QCheckBox("Calculate group components");
+    groupResolved->setToolTip(
+        "One diagonalization, followed by the total and each observer group. "
+        "Group curves and signed interference share one intensity scale. "
+        "Currently available for fully enriched models only.");
+    form->addRow(groupResolved);
+    QObject::connect(composition, &QComboBox::currentIndexChanged,
+        &window, [=](int index) {
+            if (index != 0)
+                groupResolved->setChecked(false);
+            groupResolved->setEnabled(index == 0);
+        });
     layout->addLayout(form);
 
     auto *spins = new QTableWidget;
@@ -345,7 +360,51 @@ int main(int argc, char *argv[])
     refreshWindowControls();
     windowControls->setEnabled(false);
 
+    auto *componentBar = new QWidget;
+    auto *componentLayout = new QGridLayout(componentBar);
+    componentLayout->setContentsMargins(5, 0, 5, 2);
+    componentBar->hide();
+
+    // The legend controls only visibility of already loaded curves.
+    // Toggling a checkbox never launches the engine or the renderer.
+    auto rebuildComponents = [=](const QStringList &labels,
+                                 const QList<QColor> &colors)
+    {
+        while (auto *item = componentLayout->takeAt(0)) {
+            delete item->widget();
+            delete item;
+        }
+        if (labels.isEmpty()) {
+            componentBar->hide();
+            return;
+        }
+
+        auto addComponent = [=](int index, const QString &label,
+                                const QColor &color, const QString &tip)
+        {
+            auto *box = new QCheckBox(label, componentBar);
+            box->setStyleSheet("QCheckBox { color: " + color.name() + "; }");
+            box->setToolTip(tip);
+            box->setChecked(spectrum->isComponentVisible(index));
+            componentLayout->addWidget(box, index/3, index%3);
+            QObject::connect(box, &QCheckBox::toggled, spectrum,
+                [=](bool visible) {
+                    spectrum->setComponentVisible(index, visible);
+                });
+        };
+
+        addComponent(0, "Total", QColor(35,35,35),
+                     "Coherent total observer spectrum");
+        for (int g = 0; g < labels.size(); ++g)
+            addComponent(g+1, labels[g], colors[g],
+                         "Contribution of this observer group on the common intensity scale");
+        addComponent(int(labels.size())+1, "Interference", QColor(145,45,165),
+                     "Total minus the sum of all group spectra (signed)");
+        componentBar->show();
+    };
+
     plotLayout->addWidget(windowControls);
+    plotLayout->addWidget(componentBar);
     plotLayout->addWidget(spectrum, 1);
     right->addWidget(plotPanel);
     right->addWidget(runLog);
@@ -366,6 +425,7 @@ int main(int argc, char *argv[])
         cachedJob.clear();
         rebroaden->setEnabled(false);
         windowControls->setEnabled(false);
+        componentBar->hide();
 
         spectrum->setText(
             "Spin system changed.\nCalculate spectrum again.");
@@ -380,6 +440,10 @@ int main(int argc, char *argv[])
 
     QObject::connect(
         composition, &QComboBox::currentIndexChanged,
+        &window, invalidateSpectrum);
+
+    QObject::connect(
+        groupResolved, &QCheckBox::toggled,
         &window, invalidateSpectrum);
 
     QObject::connect(
@@ -784,6 +848,7 @@ int main(int argc, char *argv[])
         fileMenu->setEnabled(true);
         rebroaden->setEnabled(!cachedJob.isEmpty());
         windowControls->setEnabled(!cachedJob.isEmpty());
+        componentBar->setEnabled(!cachedJob.isEmpty());
     };
 
 
@@ -812,9 +877,11 @@ int main(int argc, char *argv[])
             return;
         }
 
-        if (!ok)
+        if (!ok) {
+            componentBar->hide();
             spectrum->setText(
                 "Calculation completed\n\nPreview unavailable:\n" + message);
+        }
 
         window.statusBar()->showMessage(message);
     };
@@ -822,6 +889,21 @@ int main(int argc, char *argv[])
     QObject::connect(
         render, &QProcess::readyReadStandardOutput,
         &window, renderLog);
+
+    // A grouped preview renders the total and all group SSP files
+    // sequentially, using exactly the same local window specification.
+    auto launchGroupChannel = [=](int index)
+    {
+        const auto inputs = render->property("groupInputs").toStringList();
+        const auto outputs = render->property("groupOutputs").toStringList();
+        QStringList args{inputs.at(index)};
+        args.append(render->property("groupWindowArgs").toStringList());
+        args.append(outputs.at(index));
+        render->setProperty("groupIndex", index);
+        runLog->appendPlainText(
+            QString("Rendering component %1/%2").arg(index+1).arg(inputs.size()));
+        render->start(render->property("groupReader").toString(), args);
+    };
 
     QObject::connect(
         render, &QProcess::finished, &window,
@@ -852,6 +934,15 @@ int main(int argc, char *argv[])
                 return;
             }
 
+            const bool grouped = render->property("stage").toInt() == 3;
+            if (grouped) {
+                int next = render->property("groupIndex").toInt() + 1;
+                if (next < render->property("groupInputs").toStringList().size()) {
+                    launchGroupChannel(next);
+                    return;
+                }
+            }
+
             QString path = QDir(render->workingDirectory())
                 .filePath("spectrum.csv");
 
@@ -861,10 +952,26 @@ int main(int argc, char *argv[])
             double scale =
                 std::acos(-1.0) * fwhm / 2.0;
 
-            bool ok = spectrum->loadCsv(
-                path,
-                render->property("keepZoom").toBool(),
-                scale);
+            QStringList labels;
+            QList<QColor> colors;
+            bool ok = false;
+
+            if (grouped) {
+                auto paths = render->property("groupOutputs").toStringList();
+                labels = render->property("groupLabels").toStringList();
+                for (const auto &name : render->property("groupColors").toStringList())
+                    colors.append(QColor(name));
+
+                if (paths.size() == labels.size()+1 && !labels.isEmpty()) {
+                    paths.removeFirst(); // first file is the total
+                    ok = spectrum->loadGroupCsv(
+                        path, paths, labels, colors,
+                        render->property("keepZoom").toBool(), scale);
+                }
+            } else {
+                ok = spectrum->loadCsv(
+                    path, render->property("keepZoom").toBool(), scale);
+            }
 
             if (ok)
                 runLog->appendPlainText(
@@ -880,11 +987,16 @@ int main(int argc, char *argv[])
 
                 render->setProperty("displayedWindowKey",
                     render->property("requestWindowKey"));
+                rebuildComponents(labels, colors);
+                if (grouped)
+                    runLog->appendPlainText(
+                        "Group grids verified; signed interference calculated. "
+                        "AC only, common normalization.");
             }
 
             finishPreview(
                 ok ? "Spectrum displayed"
-                   : "Cannot read spectrum.csv", ok);
+                   : "Cannot read spectrum or component grids", ok);
         });
 
     QObject::connect(
@@ -940,13 +1052,22 @@ int main(int argc, char *argv[])
 
         bool mixed = QFileInfo::exists(
             QDir(jobDir).filePath("isotope-mixture.json"));
+        const auto groups = ssSuggestGroups(s.model);
+        const int groupCount = process->property("groupCount").toInt();
+        const bool grouped = groupCount > 0;
+        if (grouped && (mixed || groups.empty() ||
+            *std::max_element(groups.begin(), groups.end()) + 1 != groupCount)) {
+            finishPreview("Inconsistent observer group metadata", false);
+            return;
+        }
+
         bool fullFits = std::isfinite(span) &&
                         step > 0 && span/step <= 1999990;
-        // A mixture requires an identical absolute grid for both models.
+        // Mixtures and group spectra require identical absolute grids.
         // For Full spectrum use the common Hamiltonian span bound, with
         // the same guard and size limit as the local reader.
         double fullHi = std::max(step, span+step);
-        if (mixed && fullFits)
+        if ((mixed || grouped) && fullFits)
         {
             double intervals = std::ceil(fullHi/step);
             double actualStep = fullHi/intervals;
@@ -960,12 +1081,10 @@ int main(int argc, char *argv[])
             windowMode->clear();
             windowMode->addItem("Full spectrum", -1);
 
-            auto groups = ssSuggestGroups(s.model);
-
             for (unsigned i = 0; i < s.model.nspins; ++i)
             {
                 // One reference per group, using its first member.
-                // These are windows of the total spectrum, not group spectra.
+                // These select frequency ranges, not observer components.
                 int group = groups[i];
                 if (std::find(groups.begin(), groups.begin()+i, group)
                     != groups.begin()+i)
@@ -991,7 +1110,7 @@ int main(int argc, char *argv[])
                 windowMode->setItemData(windowMode->count()-1,
                     refs[int(i)], Qt::UserRole+1);
                 windowMode->setItemData(windowMode->count()-1,
-                    QString("Spins: %1. Reference spin: %2. Total spectrum.")
+                    QString("Spins: %1. Reference spin: %2. Frequency window.")
                         .arg(members.join(", ")).arg(i), Qt::ToolTipRole);
             }
 
@@ -1065,10 +1184,14 @@ int main(int argc, char *argv[])
                 color = QColor(20,130,65);
         }
 
+        // Total is always black in group mode, independent of the window.
+        if (grouped)
+            color = QColor(35,35,35);
         render->setProperty("requestCurveColor", color.name());
         render->setProperty("requestCurveLabel",
             windowMode->currentText() +
-                (mixed ? QString(" | Natural abundance") : QString()));
+                (mixed ? QString(" | Natural abundance") : QString()) +
+                (grouped ? QString(" | Group components") : QString()));
 
         render->setProperty("requestWindowKey", windowKey);
         render->setProperty("keepZoom", retain &&
@@ -1080,13 +1203,99 @@ int main(int argc, char *argv[])
         QString localReader = bin.absoluteFilePath("../ssp_read_window.exe");
 
         QString mixer = bin.absoluteFilePath("SpinSpecIsotopeMix.exe");
-        if (((local || mixed) && !QFileInfo(localReader).isFile()) ||
+        if (((local || mixed || grouped) && !QFileInfo(localReader).isFile()) ||
             (mixed && !QFileInfo(mixer).isFile()) ||
-            (!local && !mixed && (!QFileInfo(reader).isFile() ||
+            (!local && !mixed && !grouped && (!QFileInfo(reader).isFile() ||
                         !QFileInfo(broadener).isFile())))
         {
             finishPreview("Spectrum processing tools not found", false);
             return;
+        }
+
+        QStringList groupInputs, groupLabels, groupColors;
+        if (grouped) {
+            // Check that all files share precisely the same energy table
+            // and header (except pair count). The reader will subsequently
+            // validate each transition and the entire file.
+            auto signature = [](const QString &path) -> QByteArray {
+                QFile file(path);
+                if (!file.open(QIODevice::ReadOnly))
+                    return {};
+                QByteArray h = file.read(64);
+                if (h.size() != 64 || h.left(8) != QByteArray("SSSPBIN\0", 8))
+                    return {};
+                const auto *p = reinterpret_cast<const uchar *>(h.constData());
+                quint32 version = qFromLittleEndian<quint32>(p+8);
+                quint32 size = qFromLittleEndian<quint32>(p+12);
+                quint32 n = qFromLittleEndian<quint32>(p+16);
+                quint32 reserved = qFromLittleEndian<quint32>(p+20);
+                quint64 levels = qFromLittleEndian<quint64>(p+24);
+                quint64 pairs = qFromLittleEndian<quint64>(p+32);
+                if (version != 1 || size != 64 || reserved != 0 ||
+                    n < 1 || n > 16 || levels == 0 ||
+                    levels > (quint64(1) << n) ||
+                    pairs > levels*(levels+1)/2 ||
+                    quint64(file.size()) != 64+16*(levels+pairs))
+                    return {};
+                QByteArray table = file.read(qint64(16*levels));
+                if (table.size() != qint64(16*levels))
+                    return {};
+                h.remove(32, 8);
+                return h + table;
+            };
+
+            const QDir job(jobDir);
+            const QString total = job.absoluteFilePath("spectrum.ssp");
+            const QByteArray reference = signature(total);
+            if (reference.isEmpty()) {
+                finishPreview("Invalid total SSP", false);
+                return;
+            }
+            groupInputs.append(total);
+            if (job.entryList({"spectrum.ssp.g*.ssp"}, QDir::Files).size()
+                != groupCount) {
+                finishPreview("Incomplete observer group file set", false);
+                return;
+            }
+
+            QSet<QString> usedColors;
+            const QStringList fallback = {
+                "#148241", "#bb6a00", "#00818b", "#77513d",
+                "#566477", "#1e5abe", "#c82323"
+            };
+            for (int g = 0; g < groupCount; ++g) {
+                const QString inputPath = total + QString(".g%1.ssp").arg(g);
+                if (signature(inputPath) != reference) {
+                    finishPreview("Observer group SSP energy tables differ", false);
+                    return;
+                }
+                groupInputs.append(inputPath);
+
+                auto it = std::find(groups.begin(), groups.end(), g);
+                if (it == groups.end()) {
+                    finishPreview("Invalid observer group ID", false);
+                    return;
+                }
+                int i = int(it-groups.begin());
+                double gamma = s.model.gamma_mhz_t[i];
+                int isotopeId = ssIsotopeIndex(gamma);
+                QString isotope = isotopeId >= 0
+                    ? QString::fromLatin1(ssIsotopePresets[isotopeId].name)
+                    : QString("gamma=%1").arg(gamma,0,'g',6);
+                groupLabels.append(QString("G%1 (%2, %3 ppm)")
+                    .arg(g).arg(isotope).arg(s.model.shift_ppm[i],0,'g',7));
+
+                QString chosen = isotopeId == SS_H1 ? "#1e5abe" :
+                                 isotopeId == SS_P31 ? "#c82323" : "#148241";
+                if (usedColors.contains(chosen))
+                    for (const auto &candidate : fallback)
+                        if (!usedColors.contains(candidate)) {
+                            chosen = candidate;
+                            break;
+                        }
+                usedColors.insert(chosen);
+                groupColors.append(chosen);
+            }
         }
 
         QString previewDir = jobDir;
@@ -1111,16 +1320,43 @@ int main(int argc, char *argv[])
         left->setEnabled(false);
         fileMenu->setEnabled(false);
         windowControls->setEnabled(false);
+        componentBar->setEnabled(false);
         if (!retain)
             spectrum->setText("Preparing spectrum...");
         window.statusBar()->showMessage("Preparing spectrum...");
         window.calculation = render;
 
         render->setWorkingDirectory(previewDir);
-        render->setProperty("stage", (local || mixed) ? 2 : (reuseGrid ? 1 : 0));
+        render->setProperty("stage",
+            grouped ? 3 : ((local || mixed) ? 2 : (reuseGrid ? 1 : 0)));
         render->setProperty("fwhm", num(fwhm));
 
-        if (mixed)
+        if (grouped)
+        {
+            if (!local) {
+                lo = 0.0;
+                hi = fullHi;
+            }
+            const QDir preview(previewDir);
+            QStringList outputs{preview.absoluteFilePath("spectrum.csv")};
+            for (int g = 0; g < groupCount; ++g)
+                outputs.append(preview.absoluteFilePath(
+                    QString("group-%1.csv").arg(g)));
+
+            const QStringList common = {
+                "--window", num(lo), num(hi), num(step), num(fwhm)
+            };
+            render->setProperty("groupInputs", groupInputs);
+            render->setProperty("groupOutputs", outputs);
+            render->setProperty("groupLabels", groupLabels);
+            render->setProperty("groupColors", groupColors);
+            render->setProperty("groupWindowArgs", common);
+            render->setProperty("groupReader", localReader);
+            runLog->appendPlainText(
+                "Group preview: all components on one frequency grid");
+            launchGroupChannel(0);
+        }
+        else if (mixed)
         {
             if (!local)
             {
@@ -1266,12 +1502,40 @@ int main(int argc, char *argv[])
             if (!saveModel(false, input))
                 return;
 
+            // Derive the partition from the actual saved model, not from
+            // potentially stale display cells. Natural mixtures keep their
+            // existing calculation path until grouped mixtures are tested.
+            int groupCount = 0;
+            QStringList ids;
+            if (!natural && groupResolved->isChecked()) {
+                SSSet snapshot{};
+                char error[2048] = {};
+                const QByteArray encoded = QFile::encodeName(input);
+                if (ss_set_read(encoded.constData(), &snapshot,
+                                error, sizeof(error)) != 0) {
+                    QMessageBox::critical(&window, "Invalid model",
+                                          QString::fromLocal8Bit(error));
+                    return;
+                }
+                const auto groups = ssSuggestGroups(snapshot.model);
+                if (groups.empty()) {
+                    QMessageBox::critical(&window, "Invalid model",
+                                          "Empty observer group partition.");
+                    return;
+                }
+                groupCount = *std::max_element(groups.begin(), groups.end()) + 1;
+                for (int id : groups)
+                    ids.append(QString::number(id));
+            }
+
             cachedJob.clear();
             rebroaden->setEnabled(false);
+            componentBar->hide();
 
             job.setAutoRemove(false);
 
             process->setWorkingDirectory(job.path());
+            process->setProperty("groupCount", groupCount);
             if (natural)
             {
                 process->setProgram(mixer);
@@ -1280,8 +1544,12 @@ int main(int argc, char *argv[])
             else
             {
                 process->setProgram(engine);
-                process->setArguments(
-                    {"model.set", "spectrum.ssp", "--binary"});
+                QStringList args{"model.set", "spectrum.ssp", "--binary"};
+                if (groupCount > 0) {
+                    args.append("--groups");
+                    args.append(ids.join(","));
+                }
+                process->setArguments(args);
             }
 
             auto env = QProcessEnvironment::systemEnvironment();
@@ -1291,6 +1559,8 @@ int main(int argc, char *argv[])
 
             runLog->clear();
             runLog->appendPlainText("Output: " + job.path());
+            if (groupCount > 0)
+                runLog->appendPlainText("Observer groups: " + ids.join(", "));
 
             spectrum->setText("Calculating spectrum...");
             window.statusBar()->showMessage("Calculating...");
@@ -1298,6 +1568,7 @@ int main(int argc, char *argv[])
             left->setEnabled(false);
             fileMenu->setEnabled(false);
             windowControls->setEnabled(false);
+            componentBar->setEnabled(false);
 
             process->start();
         });
