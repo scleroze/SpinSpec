@@ -968,11 +968,13 @@ int main(int argc, char *argv[])
                     paths.removeFirst(); // first file is the total
                     ok = spectrum->loadGroupCsv(
                         path, paths, labels, colors,
-                        render->property("keepZoom").toBool(), scale);
+                        render->property("keepZoom").toBool(), scale,
+                        render->property("preservePanY").toBool());
                 }
             } else {
                 ok = spectrum->loadCsv(
-                    path, render->property("keepZoom").toBool(), scale);
+                    path, render->property("keepZoom").toBool(), scale,
+                    render->property("preservePanY").toBool());
             }
 
             if (ok)
@@ -989,6 +991,7 @@ int main(int argc, char *argv[])
 
                 render->setProperty("displayedWindowKey",
                     render->property("requestWindowKey"));
+                spectrum->setWindowPanEnabled(render->property("localWindow").toBool());
                 rebuildComponents(labels, colors);
                 if (grouped)
                     runLog->appendPlainText(
@@ -1010,8 +1013,9 @@ int main(int argc, char *argv[])
         });
 
     auto startPreview = [=, &window](
-        const QString &jobDir, double requestedFwhm)
+        const QString &jobDir, double requestedFwhm, bool fromPan = false)
     {
+        render->setProperty("preservePanY", fromPan);
         bool initial = requestedFwhm <= 0;
         bool retain = !initial && spectrum->hasSpectrum();
         render->setProperty("retainSpectrum", retain);
@@ -1199,6 +1203,7 @@ int main(int argc, char *argv[])
 
         int mode = windowMode->currentData().toInt();
         bool local = mode != -1;
+        render->setProperty("localWindow", local);
         double lo = 0, hi = 0;
         QString windowKey = "full";
         auto num = [](double value)
@@ -1686,6 +1691,28 @@ int main(int argc, char *argv[])
             && render->state() == QProcess::NotRunning
             && QApplication::activeModalWidget() == nullptr;
     };
+
+    spectrum->setWindowPanHandler([=, &cachedJob](double lo, double hi)
+    {
+        if (!canPreview() || windowMode->currentData().toInt() == -1)
+            return;
+        const int custom = windowMode->findData(-2);
+        const double half = (hi-lo)/2.0;
+        const double center = lo+half;
+        if (custom < 0 || !std::isfinite(center) ||
+            half < windowHalf->minimum() || half > windowHalf->maximum() ||
+            center > windowCenter->maximum())
+            return;
+        autoPreviewTimer->stop();
+        {
+            QSignalBlocker a(windowMode), b(windowCenter), c(windowHalf);
+            windowMode->setCurrentIndex(custom);
+            refreshWindowControls();
+            windowCenter->setValue(center);
+            windowHalf->setValue(half);
+        }
+        startPreview(cachedJob, width->value(), true);
+    });
 
     auto requestPreview = [=]()
     {
