@@ -14,6 +14,7 @@
 #include <utility>
 #include <QSet>
 #include <QStorageInfo>
+#include <QStandardItemModel>
 #include <QHelpEvent>
 #include <QToolTip>
 #include "resource_estimate.h"
@@ -1588,6 +1589,7 @@ int main(int argc, char *argv[])
         double fwhm = initial ? s.fwhm_hz : requestedFwhm;
         double step = std::min(0.01, fwhm/10.0);
         double span = 0;
+        double maxCouplingHalfSpan = 0.0;
         QVector<double> refs;
 
         for (unsigned i = 0; i < s.model.nspins; ++i)
@@ -1604,8 +1606,17 @@ int main(int argc, char *argv[])
 
             refs.append(ref);
             span += ref;
-            for (unsigned j = i+1; j < s.model.nspins; ++j)
-                span += std::abs(s.model.J_hz[i][j]);
+            double sumJ = 0.0;
+            for (unsigned j = 0; j < s.model.nspins; ++j) {
+                if (i == j)
+                    continue;
+                const double absJ = std::abs(
+                    s.model.J_hz[std::min(i,j)][std::max(i,j)]);
+                sumJ += absJ;
+                if (i < j)
+                    span += absJ;
+            }
+            maxCouplingHalfSpan = std::max(maxCouplingHalfSpan,0.5*sumJ);
         }
 
         bool mixed = QFileInfo::exists(
@@ -1747,10 +1758,45 @@ int main(int argc, char *argv[])
             windowMode->addItem("Custom range", -2);
             windowMode->setCurrentIndex(fullFits ? 0 : 1);
             refreshWindowControls();
+        }
 
-            if (!fullFits)
-                runLog->appendPlainText(
-                    "Full grid too large; using first spin reference.");
+        // A full absolute-frequency grid can be billions of points at
+        // ordinary NMR fields. Disable that choice rather than letting
+        // a known-impossible request fail after the calculation.
+        const int fullIndex = windowMode->findData(-1);
+        if (auto *model = qobject_cast<QStandardItemModel *>(windowMode->model())) {
+            if (auto *item = model->item(fullIndex)) {
+                item->setEnabled(fullFits);
+                item->setText(fullFits ? "Full spectrum" :
+                                         "Full spectrum (grid too large)");
+                item->setToolTip(fullFits ?
+                    "Render the complete positive-frequency range." :
+                    "The full grid exceeds the node limit. Select a group or custom range.");
+            }
+        }
+
+        if (!fullFits && (initial || windowMode->currentData().toInt() == -1)) {
+            QSignalBlocker modeBlock(windowMode);
+            QSignalBlocker centerBlock(windowCenter);
+            QSignalBlocker halfBlock(windowHalf);
+            if (windowMode->currentData().toInt() == -1)
+                windowMode->setCurrentIndex(1);
+
+            // Initial local view: weak-coupling multiplet estimate
+            // plus linewidth margin. This is only a display default,
+            // not a bound on the exact transition frequencies.
+            // Respect larger legacy half-widths saved in SET files.
+            double suggested = std::max({20.0,s.half_width_hz,
+                maxCouplingHalfSpan+5.0*fwhm});
+            if (!initial)
+                suggested = std::max(suggested,windowHalf->value());
+            suggested = std::min(windowHalf->maximum(),
+                                  10.0*std::ceil(suggested/10.0));
+            windowHalf->setValue(suggested);
+            refreshWindowControls();
+            runLog->appendPlainText(
+                QString("Full grid too large; using local spin window, half-width %1 Hz.")
+                    .arg(windowHalf->value(),0,'g',10));
         }
 
         int mode = windowMode->currentData().toInt();
