@@ -140,6 +140,7 @@ static int write_grid(
  * interpolated, with a pointwise absolute error bound. */
 #define WINDOW_MAX_NODES 2000000u
 #define DIRECT_MAX_PAIRS 4096u
+#define OVERVIEW_MAX_BINS 16384u
 #define DIRECT_MAX_EVALUATIONS UINT64_C(4000000)
 
 typedef struct {
@@ -165,12 +166,13 @@ static int parse_finite(const char *text, double *value)
 }
 
 static int init_window(Window *w, SSFrequencyGrid *g,
-                       double requested_step, double guard, int direct)
+                       double requested_step, double guard, int direct,
+                       int overview)
 {
     double span = w->right - w->left;
     if (w->left < 0.0 || !isfinite(span) || span <= 0.0 ||
         requested_step <= 0.0 || w->fwhm <= 0.0 ||
-        requested_step / w->fwhm > 0.100000000001 ||
+        (!overview && requested_step / w->fwhm > 0.100000000001) ||
         guard <= 0.0) {
         fprintf(stderr, "Invalid window: require 0 <= left < right, "
                         "0 < step <= FWHM/10 and guard > 0\n");
@@ -192,7 +194,11 @@ static int init_window(Window *w, SSFrequencyGrid *g,
 
     // Direct summation needs only the requested output grid. All
     // positive-frequency transitions contribute, even distant ones.
-    if (direct)
+    if (overview && w->intervals > OVERVIEW_MAX_BINS) {
+        fprintf(stderr,"Overview bin limit exceeded\n");
+        return -1;
+    }
+    if (direct || overview)
         return 0;
 
     double p = ceil(guard / w->step);
@@ -367,6 +373,46 @@ static int write_direct(FILE *out, const Window *w,
     return 0;
 }
 
+/* Coarse overview of the exact transition list. Each bin stores the
+ * integrated AC strength, NOT a sample of a broadened Lorentzian.
+ * Endpoints are zero sentinels for the plot's frequency extent.
+ * Selected-window and excluded strengths are separately checked. */
+static int write_overview(FILE *out, const Window *w,
+                          const Accumulator *bins, double included,
+                          double excluded, double ac)
+{
+    Accumulator sum = {0};
+    for (size_t i=0; i<w->intervals; ++i) {
+        if (!isfinite(bins[i].sum) || bins[i].sum < 0)
+            return -1;
+        add(&sum,bins[i].sum);
+    }
+    if (!matches(sum.sum,included) || !matches(included+excluded,ac)) {
+        fprintf(stderr,"Overview strength conservation FAILED\n");
+        return -1;
+    }
+    if (fprintf(out,"frequency_hz,intensity\n%.17g,0\n",w->left) < 0)
+        return -1;
+    double previous = w->left;
+    for (size_t i=0; i<w->intervals; ++i) {
+        const double f = w->left+((double)i+0.5)*w->step;
+        if (!isfinite(f) || f<=previous || f>=w->right ||
+            fprintf(out,"%.17g,%.17g\n",f,bins[i].sum)<0)
+            return -1;
+        previous=f;
+    }
+    if (fprintf(out,"%.17g,0\n",w->right)<0)
+        return -1;
+    puts("\nRendering method: binned AC strength overview (not Lorentzian samples)");
+    printf("Overview window: %.12g .. %.12g Hz\n",w->left,w->right);
+    printf("Overview bins: %zu\n",w->intervals);
+    printf("Bin width: %.12g Hz\n",w->step);
+    printf("Included AC strength: %.15g\n",included);
+    printf("Outside window AC strength: %.15g\n",excluded);
+    puts("Overview strength conservation: PASSED");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     setlocale(LC_NUMERIC, "C");
@@ -378,6 +424,8 @@ int main(int argc, char **argv)
                       strcmp(argv[2], "--window") == 0;
     int direct_mode = window_mode && argc == 9 &&
                       strcmp(argv[8], "--direct") == 0;
+    int overview_mode = window_mode && argc == 9 &&
+                        strcmp(argv[8], "--overview") == 0;
 
     if ((argc != 2 && argc != 3 && !grid_mode && !window_mode) ||
         (argc == 3 && (strcmp(argv[2], "--window") == 0 ||
@@ -385,7 +433,7 @@ int main(int argc, char **argv)
         fprintf(stderr,
             "Usage: %s input.ssp [output.csv]\n"
             "       %s input.ssp --grid step output.grid.csv [max_hz]\n"
-            "       %s input.ssp --window left right step fwhm output.csv [guard | --direct]\n",
+            "       %s input.ssp --window left right step fwhm output.csv [guard | --direct | --overview]\n",
             argv[0], argv[0], argv[0]);
 
         return EXIT_FAILURE;
@@ -396,6 +444,8 @@ int main(int argc, char **argv)
 
     Level *levels = NULL;
     DirectLine *direct_lines = NULL;
+    Accumulator *overview_bins = NULL;
+    Accumulator included = {0}, excluded = {0};
     size_t direct_count = 0;
     SSFrequencyGrid grid = {0};
 
@@ -412,7 +462,8 @@ int main(int argc, char **argv)
             parse_finite(argv[4], &window.right) != 0 ||
             parse_finite(argv[5], &grid_step) != 0 ||
             parse_finite(argv[6], &window.fwhm) != 0 ||
-            (argc == 9 && !direct_mode && parse_finite(argv[8], &guard) != 0)) {
+            (argc == 9 && !direct_mode && !overview_mode &&
+             parse_finite(argv[8], &guard) != 0)) {
             fprintf(stderr, "Invalid local-window parameters\n");
             return EXIT_FAILURE;
         }
@@ -541,8 +592,14 @@ int main(int argc, char **argv)
         goto cleanup;
 
     if (window_mode) {
-        if (init_window(&window, &grid, grid_step, guard, direct_mode) != 0)
+        if (init_window(&window,&grid,grid_step,guard,direct_mode,
+                        overview_mode) != 0)
             goto cleanup;
+        if (overview_mode) {
+            overview_bins = calloc(window.intervals,sizeof(*overview_bins));
+            if (!overview_bins)
+                goto cleanup;
+        }
         if (direct_mode) {
             if (pair_count > DIRECT_MAX_PAIRS ||
                 pair_count > DIRECT_MAX_EVALUATIONS/(window.intervals+1)) {
@@ -672,6 +729,18 @@ int main(int argc, char **argv)
 
                     add(&ac_moment,
                         frequency * strength);
+                } else if (overview_mode) {
+                    if (strength > 0.0) {
+                        if (frequency < window.left || frequency > window.right) {
+                            add(&excluded,strength);
+                        } else {
+                            double q = (frequency-window.left)/window.step;
+                            size_t bin = q >= (double)window.intervals ?
+                                window.intervals-1 : (size_t)q;
+                            add(&overview_bins[bin],strength);
+                            add(&included,strength);
+                        }
+                    }
                 } else if (direct_mode) {
                     if (strength > 0.0) {
                         direct_lines[direct_count].frequency = frequency;
@@ -716,7 +785,11 @@ int main(int argc, char **argv)
             goto cleanup;
         }
         output_created = 1;
-        if (direct_mode) {
+        if (overview_mode) {
+            if (write_overview(out,&window,overview_bins,included.sum,
+                               excluded.sum,ac.sum) != 0)
+                goto cleanup;
+        } else if (direct_mode) {
             if (write_direct(out, &window, direct_lines, direct_count, ac.sum) != 0)
                 goto cleanup;
         } else if (write_window(out, &window, &grid, ac.sum) != 0)
@@ -767,6 +840,7 @@ cleanup:
 
     free(levels);
     free(direct_lines);
+    free(overview_bins);
     ss_grid_free(&grid);
 
     if (result != EXIT_SUCCESS) {
