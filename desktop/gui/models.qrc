@@ -1,0 +1,26 @@
+<RCC>
+  <qresource prefix="/models">
+    <file alias="catalog.json">library_catalog.json</file>
+    <file alias="examples/two_spins.set">../../examples/two_spins.set</file>
+    <file alias="examples/three_spins.set">../../examples/three_spins.set</file>
+    <file alias="examples/fluoromethane.set">../../examples/fluoromethane.set</file>
+    <file alias="examples/difluoromethane.set">../../examples/difluoromethane.set</file>
+    <file alias="examples/trifluoromethane.set">../../examples/trifluoromethane.set</file>
+    <file alias="examples/fluoroethane.set">../../examples/fluoroethane.set</file>
+    <file alias="examples/fluorobenzene_HF_only.set">../../examples/fluorobenzene_HF_only.set</file>
+    <file alias="examples/2_2_2_TriFluoro_Ethanol.set">../../examples/2_2_2_TriFluoro_Ethanol.set</file>
+    <file alias="examples/2_2_3_3_TetraFluoro_1-Propanol.set">../../examples/2_2_3_3_TetraFluoro_1-Propanol.set</file>
+    <file alias="examples/1_3_5_Trifluoro_benzene.set">../../examples/1_3_5_Trifluoro_benzene.set</file>
+    <file alias="examples/dimethyl_phosphite.set">../../examples/dimethyl_phosphite.set</file>
+    <file alias="examples/dichlorvos.set">../../examples/dichlorvos.set</file>
+    <file alias="examples/methylphosphonic_acid_CH3_P_fragment.set">../../examples/methylphosphonic_acid_CH3_P_fragment.set</file>
+    <file alias="examples/trimethyl_phosphite_one_methoxy.set">../../examples/trimethyl_phosphite_one_methoxy.set</file>
+    <file alias="examples/dimethyl_methylphosphonate_two_methyl_groups.set">../../examples/dimethyl_methylphosphonate_two_methyl_groups.set</file>
+    <file alias="examples/Trimethyl_phosphate (one brench).set">../../examples/Trimethyl_phosphate (one brench).set</file>
+    <file alias="examples/Triethyle_phosphate (one brench).set">../../examples/Triethyle_phosphate (one brench).set</file>
+    <file alias="desktop/testdata/HP_zero.set">../../desktop/testdata/HP_zero.set</file>
+    <file alias="desktop/testdata/XA3_zero.set">../../desktop/testdata/XA3_zero.set</file>
+    <file alias="desktop/testdata/HP_earth.set">../../desktop/testdata/HP_earth.set</file>
+    <file alias="desktop/testdata/TEP16_earth.set">../../desktop/testdata/TEP16_earth.set</file>
+  </qresource>
+</RCC>
