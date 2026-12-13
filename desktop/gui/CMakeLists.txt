@@ -10,7 +10,9 @@ find_package(Qt6 REQUIRED COMPONENTS Widgets Svg)
 add_executable(SpinSpecDesktop
     main.cpp
     ../set_reader.c
+    models.qrc
 )
+set_target_properties(SpinSpecDesktop PROPERTIES AUTORCC ON)
 
 target_link_libraries(SpinSpecDesktop PRIVATE Qt6::Widgets Qt6::Svg)
 
