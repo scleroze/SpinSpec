@@ -46,6 +46,7 @@ class SpectrumView : public QLabel
     double panYmin = 0, panYmax = 1;
     bool panYWasZoomed = false;
     bool windowPanEnabled = false;
+    bool overview = false;
     std::function<void(double,double)> windowPanHandler;
     bool cursorVisible = false;
 
@@ -266,6 +267,12 @@ public:
         windowPanHandler = std::move(handler);
     }
 
+    void setOverview(bool enabled)
+    {
+        overview = enabled;
+        update();
+    }
+
     void setWindowPanEnabled(bool enabled)
     {
         windowPanEnabled = enabled;
@@ -295,6 +302,7 @@ public:
     {
         points.clear();
         components.clear();
+        overview = false;
         setWindowPanEnabled(false);
         totalVisible = true;
         totalPeak = 0;
@@ -554,7 +562,12 @@ protected:
                 (xmax-xmin)*factor,
                 minSpan, span);
 
-            setXRange(x-t*w, x+(1-t)*w);
+            if (overview && windowPanHandler && steps > 0) {
+                const double lo = std::clamp(x-t*(xmax-xmin)*factor, points.first().x(), points.last().x());
+                const double hi = std::min(points.last().x(),x+(1-t)*(xmax-xmin)*factor);
+                if (hi > lo) windowPanHandler(lo,hi);
+            } else
+                setXRange(x-t*w, x+(1-t)*w);
         }
 
         cursorPos = event->position();
@@ -648,7 +661,11 @@ protected:
                 event->position().y(),
                 r.top(),r.bottom());
 
-            if (std::abs(a-b) > 5)
+            if (overview && windowPanHandler && std::abs(a-b)>5) {
+                requestedLo = frequencyAt(std::min(a,b));
+                requestedHi = frequencyAt(std::max(a,b));
+                requestWindow = requestedHi > requestedLo;
+            } else if (std::abs(a-b) > 5)
                 setXRange(
                     frequencyAt(std::min(a,b)),
                     frequencyAt(std::max(a,b)));
@@ -816,7 +833,7 @@ protected:
             p.translate(18,r.center().y());
             p.rotate(-90);
             p.drawText(QRectF(-r.height()/2,-12,r.height(),24),
-                       Qt::AlignCenter,"Intensity (arb. units)");
+                       Qt::AlignCenter,overview ? "AC strength / bin" : "Intensity (arb. units)");
             p.restore();
         }
 
@@ -833,6 +850,8 @@ protected:
             info = QString("%1 Hz").arg(f,0,'f',std::max(3,decimals));
             if (f < points.first().x() || f > points.last().x())
                 info += " | Outside loaded window";
+            else if (overview)
+                info += " | Binned AC strength (zoom for line shape)";
             else if (totalVisible)
                 info += QString(" | %1: %2")
                     .arg(components.isEmpty() ? QString("I") : QString("Total"))
@@ -873,6 +892,15 @@ protected:
         auto drawCurve = [&](const QVector<QPointF> &data,
                              const QColor &color, double lineWidth)
         {
+            if (overview) {
+                p.setPen(QPen(color,lineWidth));
+                for (qsizetype i=1;i+1<data.size();++i) {
+                    const auto &v=data[i];
+                    if (v.x()<xmin || v.x()>xmax || v.y()==0) continue;
+                    p.drawLine(map(QPointF(v.x(),0)),map(v));
+                }
+                return;
+            }
             // Draw only the intersection with the calculated grid.
             const double left = std::max(xmin,data.first().x());
             const double right = std::min(xmax,data.last().x());
