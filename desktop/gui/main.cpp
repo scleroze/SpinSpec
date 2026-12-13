@@ -1785,9 +1785,10 @@ int main(int argc, char *argv[])
             // Initial local view: weak-coupling multiplet estimate
             // plus linewidth margin. This is only a display default,
             // not a bound on the exact transition frequencies.
-            // Respect larger legacy half-widths saved in SET files.
-            double suggested = std::max({20.0,s.half_width_hz,
-                maxCouplingHalfSpan+5.0*fwhm});
+            // Legacy SET display bounds are retained only for file
+            // compatibility; Desktop determines its own initial window.
+            double suggested = std::max(20.0,
+                maxCouplingHalfSpan+5.0*fwhm);
             if (!initial)
                 suggested = std::max(suggested,windowHalf->value());
             suggested = std::min(windowHalf->maximum(),
