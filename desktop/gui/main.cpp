@@ -11,6 +11,7 @@
 #include <QTextCursor>
 #include <QtEndian>
 #include <cstring>
+#include <utility>
 #include <QSet>
 
 class MainWindow : public QMainWindow
@@ -473,7 +474,62 @@ int main(int argc, char *argv[])
         componentBar->show();
     };
 
+    // Separate activity indicators: the quantum calculation may be
+    // skipped while the spectrum is rendered from cached transitions.
+    // Unknown-duration work uses a busy bar, not a guessed percentage.
+    enum class Phase { Idle, Busy, Done, Failed };
+    auto *progressPanel = new QWidget;
+    auto *progressLayout = new QGridLayout(progressPanel);
+    progressLayout->setContentsMargins(5,2,5,2);
+    progressLayout->setHorizontalSpacing(8);
+    progressLayout->setVerticalSpacing(3);
+
+    auto addProgressRow = [=](int row, const QString &name) {
+        auto *title = new QLabel(name);
+        auto *bar = new QProgressBar;
+        bar->setAccessibleName(name);
+        bar->setTextVisible(false);
+        bar->setRange(0,1);
+        bar->setValue(0);
+        bar->setFixedHeight(12);
+        bar->setMinimumWidth(80);
+        auto *detail = new QLabel;
+        detail->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
+        progressLayout->addWidget(title,row,0);
+        progressLayout->addWidget(bar,row,1);
+        progressLayout->addWidget(detail,row,2);
+        return std::make_pair(bar,detail);
+    };
+    const auto quantumRow = addProgressRow(0,"Quantum calculation");
+    const auto graphRow = addProgressRow(1,"Spectrum rendering");
+    progressLayout->setColumnStretch(1,1);
+    progressLayout->setColumnStretch(2,2);
+
+    auto setPhase = [](QProgressBar *bar, QLabel *detail,
+                       Phase state, const QString &message) {
+        if (state == Phase::Busy) {
+            if (bar->minimum() != 0 || bar->maximum() != 0)
+                bar->setRange(0,0);
+        } else {
+            bar->setRange(0,1);
+            bar->setValue(state == Phase::Done ? 1 : 0);
+        }
+        detail->setText(message);
+        detail->setToolTip(message);
+        bar->setToolTip(message);
+        bar->setAccessibleDescription(message);
+    };
+    auto quantumStatus = [=](Phase state, const QString &message) {
+        setPhase(quantumRow.first,quantumRow.second,state,message);
+    };
+    auto graphStatus = [=](Phase state, const QString &message) {
+        setPhase(graphRow.first,graphRow.second,state,message);
+    };
+    quantumStatus(Phase::Idle,"Not calculated");
+    graphStatus(Phase::Idle,"Waiting for transitions");
+
     plotLayout->addWidget(windowControls);
+    plotLayout->addWidget(progressPanel);
     plotLayout->addWidget(componentBar);
     plotLayout->addWidget(spectrum, 1);
     right->addWidget(plotPanel);
@@ -501,6 +557,8 @@ int main(int argc, char *argv[])
 
         spectrum->setText(
             "Spin system changed.\nCalculate spectrum again.");
+        quantumStatus(Phase::Idle,"New calculation required");
+        graphStatus(Phase::Idle,"Waiting for transitions");
 
         window.statusBar()->showMessage(
             "New calculation required");
@@ -996,13 +1054,63 @@ int main(int argc, char *argv[])
 
     process->setProcessChannelMode(QProcess::MergedChannels);
 
-    auto appendOutput = [=]()
+    // The engine already reports real stage boundaries and completed
+    // sectors. Read complete lines even if QProcess splits a message.
+    // This does not depend on a new engine binary.
+    QByteArray enginePending;
+    auto appendOutput = [=, &enginePending]()
     {
+        const QByteArray bytes = process->readAllStandardOutput();
         runLog->moveCursor(QTextCursor::End);
-        runLog->insertPlainText(
-            QString::fromLocal8Bit(
-                process->readAllStandardOutput()));
+        runLog->insertPlainText(QString::fromLocal8Bit(bytes));
         runLog->ensureCursorVisible();
+
+        enginePending.append(bytes);
+        qsizetype start = 0;
+        qsizetype end;
+        while ((end = enginePending.indexOf('\n',start)) >= 0) {
+            const QString line = QString::fromLocal8Bit(
+                enginePending.mid(start,end-start)).trimmed();
+            start = end+1;
+            QString stage;
+            if (line.startsWith("Component 1: magnetic isotope")) {
+                process->setProperty("progressIsotopologue","Isotopologue 1/2");
+                stage = "Starting";
+            } else if (line.startsWith("Component 2: spin-zero isotope")) {
+                process->setProperty("progressIsotopologue","Isotopologue 2/2");
+                stage = "Starting";
+            } else if (line == "Diagonalization:") {
+                stage = "Diagonalizing Hamiltonian";
+            } else if (line.startsWith("Sector ") && line.contains("dim=")) {
+                stage = "Diagonalization: " +
+                    line.section(':',0,0).simplified() + " complete";
+            } else if (line.startsWith("Energy blocks:")) {
+                stage = "Preparing transitions";
+            } else if (line.startsWith("Calculating observer group ")) {
+                bool ok = false;
+                const int group = line.section(' ',3,3)
+                    .section('.',0,0).toInt(&ok);
+                const int count = process->property("groupCount").toInt();
+                if (ok && group >= 0 && group < count)
+                    stage = QString("Observer group %1 / %2").arg(group+1).arg(count);
+                else
+                    stage = "Calculating observer group";
+            } else if (line.startsWith("Calculating transitions")) {
+                stage = process->property("groupCount").toInt() > 0
+                    ? QString("Total observer spectrum")
+                    : QString("Calculating transition amplitudes");
+            } else if (line.startsWith("Merging and exporting")) {
+                stage = "Merging and exporting transitions";
+            }
+            if (!stage.isEmpty()) {
+                const QString prefix =
+                    process->property("progressIsotopologue").toString();
+                quantumStatus(Phase::Busy,
+                    prefix.isEmpty() ? stage : prefix + ": " + stage);
+            }
+        }
+        if (start)
+            enginePending.remove(0,start);
     };
 
     QObject::connect(
@@ -1052,6 +1160,12 @@ int main(int argc, char *argv[])
         restoreUi();
         window.calculation = process;
 
+        const QString elapsed = QString::number(
+            timings->preview.isValid() ? timings->preview.elapsed()/1000.0 : 0.0,
+            'f',3);
+        graphStatus(ok ? Phase::Done : Phase::Failed,
+                    ok ? QString("Ready (%1 s)").arg(elapsed) :
+                         QString("Rendering failed"));
         logTime("Preview total (data ready)",timings->preview);
         timings->preview.invalidate();
         logTime(ok ? "Total to plot ready" : "Total to preview failure",
@@ -1091,6 +1205,8 @@ int main(int argc, char *argv[])
         args.append(render->property("groupWindowArgs").toStringList());
         args.append(outputs.at(index));
         render->setProperty("groupIndex", index);
+        graphStatus(Phase::Busy,QString("Component %1 / %2")
+                    .arg(index+1).arg(inputs.size()));
         runLog->appendPlainText(
             QString("Rendering component %1/%2").arg(index+1).arg(inputs.size()));
         launchRender(render->property("groupReader").toString(), args);
@@ -1117,6 +1233,7 @@ int main(int argc, char *argv[])
             if (render->property("stage").toInt() == 0)
             {
                 render->setProperty("stage", 1);
+                graphStatus(Phase::Busy,"Lorentzian broadening (FFT)");
 
                 QString tool = QDir(
                     QCoreApplication::applicationDirPath())
@@ -1153,6 +1270,7 @@ int main(int argc, char *argv[])
             QStringList labels;
             QList<QColor> colors;
             bool ok = false;
+            graphStatus(Phase::Busy,"Loading curves into plot");
             QElapsedTimer importTimer;
             importTimer.start();
 
@@ -1226,6 +1344,9 @@ int main(int argc, char *argv[])
         if (!initial || !timings->overall.isValid())
             timings->overall.start();
         timings->preview.start();
+        if (!initial)
+            quantumStatus(Phase::Done,"Reusing saved transitions");
+        graphStatus(Phase::Busy,"Preparing frequency range");
         bool retain = !initial && spectrum->hasSpectrum();
         render->setProperty("retainSpectrum", retain);
         render->setProperty("keepZoom", false);
@@ -1655,6 +1776,7 @@ int main(int argc, char *argv[])
                 lo = 0.0;
                 hi = fullHi;
             }
+            graphStatus(Phase::Busy,"Rendering isotope mixture");
             runLog->appendPlainText(
                 "Natural abundance: rendering both cached components");
             launchRender(mixer, {
@@ -1664,6 +1786,7 @@ int main(int argc, char *argv[])
         }
         else if (local)
         {
+            graphStatus(Phase::Busy,"Rendering local frequency window");
             runLog->appendPlainText(QString("Local window: %1 .. %2 Hz")
                                     .arg(num(lo)).arg(num(hi)));
             launchRender(localReader, {
@@ -1674,12 +1797,14 @@ int main(int argc, char *argv[])
         }
         else if (reuseGrid)
         {
+            graphStatus(Phase::Busy,"Broadening cached grid (FFT)");
             runLog->appendPlainText("Reusing existing frequency grid");
             launchRender(broadener, {oldGrid, num(fwhm), "spectrum.csv",
                                       "--right-margin"});
         }
         else
         {
+            graphStatus(Phase::Busy,"Building frequency grid");
             launchRender(reader, {
                 QDir(jobDir).filePath("spectrum.ssp"),
                 "--grid", num(step), "grid.csv", num(span)
@@ -1693,6 +1818,9 @@ int main(int argc, char *argv[])
             int code, QProcess::ExitStatus status)
         {
             appendOutput();
+            const QString elapsed = QString::number(
+                timings->engine.isValid() ? timings->engine.elapsed()/1000.0 : 0.0,
+                'f',3);
             logTime("Engine process wall time (including startup)",timings->engine);
             timings->engine.invalidate();
 
@@ -1709,11 +1837,14 @@ int main(int argc, char *argv[])
             {
                 cachedJob = process->workingDirectory();
                 cachedPhysicsKey = process->property("physicsKey").toString();
+                quantumStatus(Phase::Done,QString("Completed (%1 s)").arg(elapsed));
                 startPreview(cachedJob, 0);
             }
             else
             {
                 restoreUi();
+                quantumStatus(Phase::Failed,"Calculation failed");
+                graphStatus(Phase::Idle,"Not rendered");
                 logTime("Total to calculation failure",timings->overall);
                 timings->overall.invalidate();
                 spectrum->setText("Calculation failed");
@@ -1731,6 +1862,8 @@ int main(int argc, char *argv[])
             if (error == QProcess::FailedToStart)
             {
                 restoreUi();
+                quantumStatus(Phase::Failed,"Engine failed to start");
+                graphStatus(Phase::Idle,"Not rendered");
                 logTime("Engine failed to start",timings->engine);
                 timings->engine.invalidate();
                 timings->overall.invalidate();
@@ -1742,7 +1875,7 @@ int main(int argc, char *argv[])
 
     QObject::connect(
         calculate, &QPushButton::clicked, &window,
-        [=, &window, &cachedJob, &cachedPhysicsKey]()
+        [=, &window, &cachedJob, &cachedPhysicsKey, &enginePending]()
         {
             if (process->state() != QProcess::NotRunning ||
                 render->state() != QProcess::NotRunning)
@@ -1879,11 +2012,15 @@ int main(int argc, char *argv[])
             env.insert("OMP_NUM_THREADS", "4");
             process->setProcessEnvironment(env);
 
+            enginePending.clear();
+            process->setProperty("progressIsotopologue",QString());
             runLog->clear();
             runLog->appendPlainText("Output: " + job.path());
             if (groupCount > 0)
                 runLog->appendPlainText("Observer groups: " + ids.join(", "));
 
+            quantumStatus(Phase::Busy,"Starting engine");
+            graphStatus(Phase::Idle,"Waiting for transitions");
             spectrum->setText("Calculating spectrum...");
             window.statusBar()->showMessage("Calculating...");
 
