@@ -116,8 +116,8 @@ static int calculate(const QString &engine)
     char error[2048] = {};
     if (ss_set_read("model.set", &s, error, sizeof(error)) != 0)
         return fail(QString::fromLocal8Bit(error));
-    if (s.field_sweep || s.model.nspins < 1 || s.model.nspins > 6)
-        return fail("This GUI test supports single fields and 1-6 spins.");
+    if (s.field_sweep || s.model.nspins < 1 || s.model.nspins > SS_MAX_SPINS)
+        return fail("This helper supports single fields and 1-16 spin-1/2 nuclei.");
 
     int site = -1;
     double p = 0.0;
@@ -277,7 +277,7 @@ static int window(const QStringList &args)
     const auto meta = doc.object();
     const int n = meta.value("nspins_present").toInt();
     const double p = meta.value("probability_present").toDouble(-1);
-    if (meta.value("version").toInt() != 1 || n < 1 || n > 6 ||
+    if (meta.value("version").toInt() != 1 || n < 1 || n > SS_MAX_SPINS ||
         !std::isfinite(p) || p <= 0 || p >= 1 ||
         meta.value("nspins_absent").toInt(-1) != n-1 ||
         !validSsp(root.filePath("spectrum.ssp"), unsigned(n)) ||
