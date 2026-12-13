@@ -54,6 +54,9 @@ extern "C" {
 }
 #include "spin_groups.h"
 #include "input_widgets.h"
+#include "model_library.h"
+#include <QStandardPaths>
+#include <QTemporaryFile>
 
 // A compact presentation of the symmetric coupling matrix.
 // Format only the painted value: EditRole and the model retain the
@@ -724,12 +727,43 @@ int main(int argc, char *argv[])
     QString loadedPath;
 
     auto *fileMenu = window.menuBar()->addMenu("&File");
+    auto *libraryMenu = window.menuBar()->addMenu("&Library");
     auto *settingsMenu = window.menuBar()->addMenu("&Settings");
 
     // Keep the output root outside the model, in per-user settings.
     // Preserve the established F: directory when it exists; never
     // silently redirect a potentially large calculation to another disk.
     auto *preferences = new QSettings("SpinSpec", "SpinSpecDesktop", &window);
+    const QString libraryKey = "models/directory";
+    const QString documents = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
+    const QString defaultLibrary = QDir(documents.isEmpty() ? QDir::homePath() : documents)
+        .filePath("SpinSpec/Models");
+    auto libraryRoot = [=]() {
+        return preferences->value(libraryKey,defaultLibrary).toString();
+    };
+    auto *chooseLibrary = settingsMenu->addAction("Model library directory...");
+    QObject::connect(chooseLibrary,&QAction::triggered,&window,[=,&window]() {
+        QString initial = libraryRoot();
+        if (!QFileInfo(initial).isDir())
+            initial = QDir::homePath();
+        const QString path = QFileDialog::getExistingDirectory(
+            &window,"Personal model library",initial);
+        if (path.isEmpty())
+            return;
+        QTemporaryFile probe(QDir(path).filePath(".spinspec-probe-XXXXXX"));
+        if (!probe.open()) {
+            QMessageBox::warning(&window,"Library directory",probe.errorString());
+            return;
+        }
+        preferences->setValue(libraryKey,QDir(path).absolutePath());
+        preferences->sync();
+        if (preferences->status() != QSettings::NoError) {
+            QMessageBox::warning(&window,"Settings",
+                "Cannot save the library directory permanently.");
+            return;
+        }
+        window.statusBar()->showMessage("Model library: "+QDir::toNativeSeparators(path));
+    });
     const QString outputKey = "calculation/outputDirectory";
     const QString defaultRoot = QDir("F:/SpinSpec-results").exists()
         ? QString("F:/SpinSpec-results") : QString();
@@ -816,26 +850,37 @@ int main(int argc, char *argv[])
     auto *openAction = fileMenu->addAction("&Open...");
     openAction->setShortcut(QKeySequence::Open);
 
-    QObject::connect(
-        openAction, &QAction::triggered, &window,
-        [=, &window, &loadedSet, &loadedPath]()
+    auto loadModel = [=,&window,&loadedSet,&loadedPath](const QString &path)
         {
-            QString path = QFileDialog::getOpenFileName(
-                &window,
-                "Open spin system",
-                loadedPath.isEmpty()
-                    ? QDir::currentPath()
-                    : QFileInfo(loadedPath).absolutePath(),
-                "SpinSpec models (*.set);;All files (*)"
-            );
-
             if (path.isEmpty())
                 return;
 
+            // Read both Qt resources and native paths through QFile.
+            // Keep the existing C SET parser as the format authority.
+            QFile source(path);
+            if (!source.open(QIODevice::ReadOnly)) {
+                QMessageBox::warning(&window,"Cannot open model",source.errorString());
+                return;
+            }
+            if (source.size() > 1024*1024) {
+                QMessageBox::warning(&window,"Cannot open model","SET file exceeds 1 MiB.");
+                return;
+            }
+            const QByteArray contents = source.readAll();
+            QTemporaryFile temporary;
+            if (source.error() != QFileDevice::NoError ||
+                !temporary.open() ||
+                temporary.write(contents) != contents.size() || !temporary.flush()) {
+                QMessageBox::warning(&window,"Cannot open model",
+                    "Cannot prepare SET data for parsing.");
+                return;
+            }
+            const QString parsePath = temporary.fileName();
+            temporary.close();
             SSSet s{};
             char error[2048] = {};
 
-            QByteArray nativePath = QFile::encodeName(path);
+            QByteArray nativePath = QFile::encodeName(parsePath);
 
             if (ss_set_read(nativePath.constData(),
                             &s, error, sizeof(error)) != 0)
@@ -919,12 +964,25 @@ int main(int argc, char *argv[])
                 QString("Loaded %1 spins: %2")
                     .arg(count)
                     .arg(QFileInfo(path).fileName()));
-        });
+        };
 
+    QObject::connect(openAction,&QAction::triggered,&window,
+        [=,&window,&loadedPath]() {
+            const QString initial = loadedPath.isEmpty() || loadedPath.startsWith(":/")
+                ? libraryRoot() : QFileInfo(loadedPath).absolutePath();
+            loadModel(QFileDialog::getOpenFileName(&window,"Open spin system",
+                QFileInfo(initial).isDir() ? initial : QDir::homePath(),
+                "SpinSpec models (*.set);;All files (*)"));
+        });
+    auto *openLibrary = libraryMenu->addAction("Open from library...");
+    QObject::connect(openLibrary,&QAction::triggered,&window,[=,&window]() {
+        loadModel(ssChooseLibraryModel(&window,libraryRoot()));
+    });
 
     auto saveModel = [=, &window, &loadedSet, &loadedPath]
                      (bool saveAs,
-                      const QString &snapshotPath = QString()) -> bool
+                      const QString &snapshotPath = QString(),
+                      const QString &personalPath = QString()) -> bool
     {
         SSSet s = loadedSet;
 
@@ -1005,15 +1063,20 @@ int main(int argc, char *argv[])
             s.y_min[0] = s.y_max[0] = NAN;
         }
 
-        QString path = snapshotPath.isEmpty()
-            ? loadedPath : snapshotPath;
+        QString path = !snapshotPath.isEmpty() ? snapshotPath :
+            !personalPath.isEmpty() ? personalPath : loadedPath;
 
-        if (snapshotPath.isEmpty() && (saveAs || path.isEmpty()))
+        if (snapshotPath.isEmpty() && personalPath.isEmpty() &&
+            (saveAs || path.isEmpty() || path.startsWith(":/")))
         {
             QFileDialog dialog(
                 &window,
                 "Save spin system",
-                path.isEmpty() ? "model.set" : path,
+                path.isEmpty() || path.startsWith(":/")
+                    ? QDir(QFileInfo(libraryRoot()).isDir() ? libraryRoot() :
+                           QDir::homePath()).filePath(path.isEmpty() ? "model.set" :
+                               QFileInfo(path).fileName())
+                    : path,
                 "SpinSpec models (*.set)");
 
             dialog.setAcceptMode(QFileDialog::AcceptSave);
@@ -1095,6 +1158,13 @@ int main(int argc, char *argv[])
 
         out.flush();
 
+        if (!personalPath.isEmpty()) {
+            const QByteArray title = QFileInfo(personalPath).completeBaseName().toUtf8();
+            std::memset(s.title,0,sizeof(s.title));
+            std::memcpy(s.title,title.constData(),
+                std::min<size_t>(size_t(title.size()),sizeof(s.title)-1));
+        }
+
         QByteArray data = "# ";
         data += (s.title[0] ? s.title : "SpinSpec model");
         data += '\n';
@@ -1140,6 +1210,40 @@ int main(int argc, char *argv[])
     QObject::connect(
         saveAsAction, &QAction::triggered, &window,
         [saveModel]() { saveModel(true); });
+
+    auto *saveLibrary = libraryMenu->addAction("Save to my library...");
+    QObject::connect(saveLibrary,&QAction::triggered,&window,
+        [=,&window,&loadedPath]() {
+            QString root = libraryRoot();
+            if (root.isEmpty() || !QDir().mkpath(root)) {
+                QMessageBox::warning(&window,"Model library",
+                    "Cannot create the personal model directory. Check Settings.");
+                return;
+            }
+            bool ok = false;
+            QString name = QInputDialog::getText(&window,"Save to my library",
+                "Model name:",QLineEdit::Normal,
+                loadedPath.isEmpty() ? QString("My model") :
+                    QFileInfo(loadedPath).completeBaseName(),&ok);
+            if (!ok)
+                return;
+            name = name.trimmed();
+            if (name.endsWith(".set",Qt::CaseInsensitive))
+                name.chop(4);
+            if (!ssValidModelName(name)) {
+                QMessageBox::warning(&window,"Invalid model name",
+                    "Use a valid filename without path separators.");
+                return;
+            }
+            const QString path = QDir(root).filePath(name+".set");
+            if (QFileInfo::exists(path) &&
+                QMessageBox::question(&window,"Replace model",
+                    "Replace the existing personal model?",
+                    QMessageBox::Yes|QMessageBox::No,QMessageBox::No)
+                    != QMessageBox::Yes)
+                return;
+            saveModel(false,QString(),path);
+        });
 
     fileMenu->addSeparator();
 
@@ -1238,6 +1342,7 @@ int main(int argc, char *argv[])
     {
         left->setEnabled(true);
         fileMenu->setEnabled(true);
+        libraryMenu->setEnabled(true);
         settingsMenu->setEnabled(true);
         updateCalculateLabel();
         windowControls->setEnabled(!cachedJob.isEmpty());
@@ -1847,6 +1952,7 @@ int main(int argc, char *argv[])
 
         left->setEnabled(false);
         fileMenu->setEnabled(false);
+        libraryMenu->setEnabled(false);
         settingsMenu->setEnabled(false);
         windowControls->setEnabled(false);
         componentBar->setEnabled(false);
@@ -2247,6 +2353,7 @@ int main(int argc, char *argv[])
 
             left->setEnabled(false);
             fileMenu->setEnabled(false);
+        libraryMenu->setEnabled(false);
             settingsMenu->setEnabled(false);
             windowControls->setEnabled(false);
             componentBar->setEnabled(false);
