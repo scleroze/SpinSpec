@@ -851,21 +851,21 @@ int main(int argc, char *argv[])
     auto *openAction = fileMenu->addAction("&Open...");
     openAction->setShortcut(QKeySequence::Open);
 
-    auto loadModel = [=,&window,&loadedSet,&loadedPath](const QString &path)
+    auto loadModel = [=,&window,&loadedSet,&loadedPath](const QString &path) -> bool
         {
             if (path.isEmpty())
-                return;
+                return false;
 
             // Read both Qt resources and native paths through QFile.
             // Keep the existing C SET parser as the format authority.
             QFile source(path);
             if (!source.open(QIODevice::ReadOnly)) {
                 QMessageBox::warning(&window,"Cannot open model",source.errorString());
-                return;
+                return false;
             }
             if (source.size() > 1024*1024) {
                 QMessageBox::warning(&window,"Cannot open model","SET file exceeds 1 MiB.");
-                return;
+                return false;
             }
             const QByteArray contents = source.readAll();
             QTemporaryFile temporary;
@@ -874,7 +874,7 @@ int main(int argc, char *argv[])
                 temporary.write(contents) != contents.size() || !temporary.flush()) {
                 QMessageBox::warning(&window,"Cannot open model",
                     "Cannot prepare SET data for parsing.");
-                return;
+                return false;
             }
             const QString parsePath = temporary.fileName();
             temporary.close();
@@ -889,7 +889,7 @@ int main(int argc, char *argv[])
                 QMessageBox::critical(
                     &window, "Cannot open model",
                     QString::fromLocal8Bit(error));
-                return;
+                return false;
             }
 
             if (s.field_sweep)
@@ -898,7 +898,7 @@ int main(int argc, char *argv[])
                     &window, "Field sweep",
                     "Field sweeps are not supported "
                     "by this GUI yet.");
-                return;
+                return false;
             }
 
             auto fits = [](QDoubleSpinBox *box, double v)
@@ -917,7 +917,7 @@ int main(int argc, char *argv[])
                     &window, "Unsupported parameters",
                     "Field or linewidth exceeds the "
                     "editor range or precision.");
-                return;
+                return false;
             }
 
             QSignalBlocker bn(n);
@@ -965,6 +965,7 @@ int main(int argc, char *argv[])
                 QString("Loaded %1 spins: %2")
                     .arg(count)
                     .arg(QFileInfo(path).fileName()));
+            return true;
         };
 
     QObject::connect(openAction,&QAction::triggered,&window,
@@ -977,7 +978,10 @@ int main(int argc, char *argv[])
         });
     auto *openLibrary = libraryMenu->addAction("Open from library...");
     QObject::connect(openLibrary,&QAction::triggered,&window,[=,&window]() {
-        loadModel(ssChooseLibraryModel(&window,libraryRoot()));
+        if (loadModel(ssChooseLibraryModel(&window,libraryRoot()))) {
+            windowMode->setCurrentIndex(0);
+            calculate->click();
+        }
     });
 
     auto saveModel = [=, &window, &loadedSet, &loadedPath]
@@ -1427,6 +1431,8 @@ int main(int argc, char *argv[])
         QStringList args{inputs.at(index)};
         args.append(render->property("groupWindowArgs").toStringList());
         args.append(outputs.at(index));
+        if (render->property("overview").toBool())
+            args.append("--overview");
         render->setProperty("groupIndex", index);
         graphStatus(Phase::Busy,QString("Component %1 / %2")
                     .arg(index+1).arg(inputs.size()));
@@ -1487,8 +1493,8 @@ int main(int argc, char *argv[])
             double fwhm =
                 render->property("fwhm").toDouble();
 
-            double scale =
-                std::acos(-1.0) * fwhm / 2.0;
+            const bool overview = render->property("overview").toBool();
+            double scale = overview ? 1.0 : std::acos(-1.0)*fwhm/2.0;
 
             QStringList labels;
             QList<QColor> colors;
@@ -1520,7 +1526,8 @@ int main(int argc, char *argv[])
 
             if (ok)
                 runLog->appendPlainText(
-                    "Display normalization: constant peak height");
+                    overview ? "Display: integrated AC strength per bin" :
+                               "Display normalization: constant peak height");
 
             if (ok)
             {
@@ -1534,6 +1541,7 @@ int main(int argc, char *argv[])
                     render->property("requestWindowKey"));
                 render->setProperty("displayedJob",render->property("requestJob"));
                 render->setProperty("displayedPlotKey",render->property("requestPlotKey"));
+                spectrum->setOverview(overview);
                 spectrum->setWindowPanEnabled(render->property("localWindow").toBool());
                 rebuildComponents(labels, colors);
                 saveImage->setEnabled(true);
@@ -1756,48 +1764,22 @@ int main(int argc, char *argv[])
             }
 
             windowMode->addItem("Custom range", -2);
-            windowMode->setCurrentIndex(fullFits ? 0 : 1);
+            windowMode->setCurrentIndex(0);
             refreshWindowControls();
         }
 
-        // A full absolute-frequency grid can be billions of points at
-        // ordinary NMR fields. Disable that choice rather than letting
-        // a known-impossible request fail after the calculation.
+        // Full spectrum remains selectable, even at high fields.
         const int fullIndex = windowMode->findData(-1);
         if (auto *model = qobject_cast<QStandardItemModel *>(windowMode->model())) {
             if (auto *item = model->item(fullIndex)) {
-                item->setEnabled(fullFits);
-                item->setText(fullFits ? "Full spectrum" :
-                                         "Full spectrum (grid too large)");
-                item->setToolTip(fullFits ?
-                    "Render the complete positive-frequency range." :
-                    "The full grid exceeds the node limit. Select a group or custom range.");
+                item->setEnabled(true);
+                item->setText(fullFits ? "Full spectrum" : "Full spectrum (overview)");
             }
         }
-
-        if (!fullFits && (initial || windowMode->currentData().toInt() == -1)) {
-            QSignalBlocker modeBlock(windowMode);
-            QSignalBlocker centerBlock(windowCenter);
+        if (initial) {
             QSignalBlocker halfBlock(windowHalf);
-            if (windowMode->currentData().toInt() == -1)
-                windowMode->setCurrentIndex(1);
-
-            // Initial local view: weak-coupling multiplet estimate
-            // plus linewidth margin. This is only a display default,
-            // not a bound on the exact transition frequencies.
-            // Legacy SET display bounds are retained only for file
-            // compatibility; Desktop determines its own initial window.
-            double suggested = std::max(20.0,
-                maxCouplingHalfSpan+5.0*fwhm);
-            if (!initial)
-                suggested = std::max(suggested,windowHalf->value());
-            suggested = std::min(windowHalf->maximum(),
-                                  10.0*std::ceil(suggested/10.0));
-            windowHalf->setValue(suggested);
-            refreshWindowControls();
-            runLog->appendPlainText(
-                QString("Full grid too large; using local spin window, half-width %1 Hz.")
-                    .arg(windowHalf->value(),0,'g',10));
+            windowHalf->setValue(std::min(windowHalf->maximum(),
+                10.0*std::ceil(std::max(20.0,maxCouplingHalfSpan+5.0*fwhm)/10.0)));
         }
 
         int mode = windowMode->currentData().toInt();
@@ -1808,11 +1790,10 @@ int main(int argc, char *argv[])
         auto num = [](double value)
         { return QString::number(value, 'g', 17); };
 
-        if (!local && !fullFits)
-        {
-            finishPreview(
-                "Full grid too large. Select a spin or custom window.", false);
-            return;
+        bool overview = !local && !fullFits;
+        if (overview) {
+            lo = 0;
+            hi = fullHi;
         }
 
         if (local)
@@ -1836,14 +1817,18 @@ int main(int argc, char *argv[])
                 lo+actualStep == lo || hi-actualStep == hi ||
                 nodes > 2000000)
             {
-                finishPreview(
-                    "Local grid too large or step below frequency precision. "
-                    "Reduce half-width or increase FWHM.", false);
-                return;
+                if (!std::isfinite(hi) || hi <= lo) {
+                    finishPreview("Invalid frequency range",false);
+                    return;
+                }
+                overview = true;
             }
             windowKey = "local:" + num(lo) + ":" + num(hi);
         }
 
+        if (overview)
+            step = (hi-lo)/8192.0;
+        render->setProperty("overview",overview);
         QColor color(35,35,35);
 
         if (mode == -2)
@@ -1868,6 +1853,7 @@ int main(int argc, char *argv[])
         render->setProperty("requestCurveColor", color.name());
         render->setProperty("requestCurveLabel",
             windowMode->currentText() +
+                (overview ? QString(" | AC strength/bin") : QString()) +
                 (mixed ? QString(" | Natural abundance") : QString()) +
                 (grouped ? QString(" | Group components") : QString()));
 
@@ -1883,9 +1869,9 @@ int main(int argc, char *argv[])
         QString localReader = bin.absoluteFilePath("../ssp_read_window.exe");
 
         QString mixer = bin.absoluteFilePath("SpinSpecIsotopeMix.exe");
-        if (((local || mixed || grouped) && !QFileInfo(localReader).isFile()) ||
+        if (((overview || local || mixed || grouped) && !QFileInfo(localReader).isFile()) ||
             (mixed && !QFileInfo(mixer).isFile()) ||
-            (!local && !mixed && !grouped && (!QFileInfo(reader).isFile() ||
+            (!overview && !local && !mixed && !grouped && (!QFileInfo(reader).isFile() ||
                         !QFileInfo(broadener).isFile())))
         {
             finishPreview("Spectrum processing tools not found", false);
@@ -1981,7 +1967,7 @@ int main(int argc, char *argv[])
         QString previewDir = jobDir;
         QString oldGrid = QDir(jobDir).filePath("grid.csv");
         double oldStep = std::min(0.01, s.fwhm_hz/10);
-        bool reuseGrid = !local && !initial &&
+        bool reuseGrid = !overview && !local && !initial &&
                          QFileInfo(oldGrid).isFile() && oldStep <= step;
 
         if (!initial)
@@ -2010,7 +1996,7 @@ int main(int argc, char *argv[])
 
         render->setWorkingDirectory(previewDir);
         render->setProperty("stage",
-            grouped ? 3 : ((local || mixed) ? 2 : (reuseGrid ? 1 : 0)));
+            grouped ? 3 : ((overview || local || mixed) ? 2 : (reuseGrid ? 1 : 0)));
         render->setProperty("fwhm", num(fwhm));
         logTime("Preview preparation (model, range, files)",timings->preview);
 
@@ -2049,21 +2035,20 @@ int main(int argc, char *argv[])
             graphStatus(Phase::Busy,"Rendering isotope mixture");
             runLog->appendPlainText(
                 "Natural abundance: rendering both cached components");
-            launchRender(mixer, {
-                "window", localReader, jobDir,
-                num(lo), num(hi), num(step), num(fwhm), "spectrum.csv"
-            });
+            QStringList args{"window",localReader,jobDir,
+                num(lo),num(hi),num(step),num(fwhm),"spectrum.csv"};
+            if (overview) args.append("--overview");
+            launchRender(mixer,args);
         }
-        else if (local)
+        else if (local || overview)
         {
-            graphStatus(Phase::Busy,"Rendering local frequency window");
+            graphStatus(Phase::Busy,overview ? "Rendering overview" : "Rendering local frequency window");
             runLog->appendPlainText(QString("Local window: %1 .. %2 Hz")
                                     .arg(num(lo)).arg(num(hi)));
-            launchRender(localReader, {
-                QDir(jobDir).filePath("spectrum.ssp"),
-                "--window", num(lo), num(hi), num(step), num(fwhm),
-                "spectrum.csv"
-            });
+            QStringList args{QDir(jobDir).filePath("spectrum.ssp"),
+                "--window",num(lo),num(hi),num(step),num(fwhm),"spectrum.csv"};
+            if (overview) args.append("--overview");
+            launchRender(localReader,args);
         }
         else if (reuseGrid)
         {
@@ -2429,7 +2414,8 @@ int main(int argc, char *argv[])
 
     spectrum->setWindowPanHandler([=, &cachedJob](double lo, double hi)
     {
-        if (!canPreview() || windowMode->currentData().toInt() == -1)
+        if (!canPreview() || (windowMode->currentData().toInt() == -1 &&
+                              !render->property("overview").toBool()))
             return;
         const int custom = windowMode->findData(-2);
         const double half = (hi-lo)/2.0;
@@ -2446,7 +2432,8 @@ int main(int argc, char *argv[])
             windowCenter->setValue(center);
             windowHalf->setValue(half);
         }
-        startPreview(cachedJob, width->value(), true);
+        startPreview(cachedJob, width->value(),
+                     !render->property("overview").toBool());
     });
 
     auto requestPreview = [=]()
