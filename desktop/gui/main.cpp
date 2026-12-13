@@ -292,11 +292,60 @@ int main(int argc, char *argv[])
     calculate->setEnabled(true);
     layout->addWidget(calculate);
 
-    auto *rebroaden = new QPushButton("Apply linewidth");
-    rebroaden->setEnabled(false);
-    layout->addWidget(rebroaden);
-
     QString cachedJob;
+    QString cachedPhysicsKey;
+
+    auto readModelCell = [](QTableWidget *table, int row, int col, double &value)
+    {
+        auto *item = table->item(row,col);
+        if (!item)
+            return false;
+        QString text = item->text().trimmed();
+        text.replace(',', '.');
+        bool ok = false;
+        value = text.toDouble(&ok);
+        return ok && std::isfinite(value);
+    };
+
+    // Only parameters that affect transition frequencies, strengths or
+    // requested observer channels belong to the calculation identity.
+    // Numeric comparison is independent of formatting/trailing zeros.
+    auto physicsKey = [=]() -> QString
+    {
+        QStringList values{
+            QString::number(n->value()),
+            QString::number(composition->currentIndex()),
+            QString::number(int(groupResolved->isChecked()))
+        };
+        auto append = [&](double value) {
+            values.append(QString::number(value == 0 ? 0.0 : value,'g',17));
+        };
+        append(field->value());
+        for (int i = 0; i < n->value(); ++i) {
+            double value;
+            if (!readModelCell(spins,i,0,value))
+                return {};
+            append(value);
+            if (!readModelCell(spins,i,1,value))
+                return {};
+            append(value);
+            for (int j = i+1; j < n->value(); ++j) {
+                if (!readModelCell(matrix,i,j,value))
+                    return {};
+                append(value);
+            }
+        }
+        return values.join('|');
+    };
+
+    auto updateCalculateLabel = [=, &cachedJob]() {
+        bool cached = !cachedJob.isEmpty();
+        calculate->setText(cached ? "Update spectrum" : "Calculate spectrum");
+        calculate->setToolTip(cached
+            ? "Reuse saved transitions; no diagonalization."
+            : "Calculate energy levels and transition strengths for the current model.");
+    };
+    updateCalculateLabel();
 
     auto *spectrum = new SpectrumView("No spectrum calculated");
     spectrum->setAlignment(Qt::AlignCenter);
@@ -338,12 +387,30 @@ int main(int argc, char *argv[])
 
     windowLayout->addWidget(new QLabel("Frequency window:"), 0, 0);
     windowLayout->addWidget(windowMode, 0, 1, 1, 3);
+    auto *saveImage = new QPushButton("Save image...");
+    saveImage->setEnabled(false);
+    windowLayout->addWidget(saveImage, 0, 4);
     windowLayout->addWidget(new QLabel("Center (Hz):"), 1, 0);
     windowLayout->addWidget(windowCenter, 1, 1);
     windowLayout->addWidget(new QLabel("Half-width (Hz):"), 1, 2);
     windowLayout->addWidget(windowHalf, 1, 3);
     windowLayout->setColumnStretch(1, 1);
     windowLayout->setColumnStretch(3, 1);
+
+    // Rendering identity excludes zoom, pan within the loaded data,
+    // and the visibility of already calculated curves.
+    auto plotKey = [=]() -> QString {
+        const int mode = windowMode->currentData().toInt();
+        QStringList values{
+            QString::number(width->value(),'g',17),
+            QString::number(mode)
+        };
+        if (mode != -1)
+            values.append(QString::number(windowHalf->value(),'g',17));
+        if (mode == -2)
+            values.append(QString::number(windowCenter->value(),'g',17));
+        return values.join('|');
+    };
 
     auto refreshWindowControls = [=]()
     {
@@ -419,15 +486,17 @@ int main(int argc, char *argv[])
 
 
 
-    auto invalidateSpectrum = [=, &cachedJob, &window]()
+    auto invalidateSpectrum = [=, &cachedJob, &cachedPhysicsKey, &window]()
     {
-        if (cachedJob.isEmpty())
+        if (cachedJob.isEmpty() || physicsKey() == cachedPhysicsKey)
             return;
 
         cachedJob.clear();
-        rebroaden->setEnabled(false);
+        cachedPhysicsKey.clear();
+        updateCalculateLabel();
         windowControls->setEnabled(false);
         componentBar->hide();
+        saveImage->setEnabled(false);
 
         spectrum->setText(
             "Spin system changed.\nCalculate spectrum again.");
@@ -454,11 +523,17 @@ int main(int argc, char *argv[])
 
     QObject::connect(
         spins, &QTableWidget::cellChanged,
-        &window, invalidateSpectrum);
+        &window, [=](int, int col) {
+            if (col < 2)
+                invalidateSpectrum();
+        });
 
     QObject::connect(
         matrix, &QTableWidget::cellChanged,
-        &window, invalidateSpectrum);
+        &window, [=](int i, int j) {
+            if (i < j)
+                invalidateSpectrum();
+        });
 
     QObject::connect(
         width, &QDoubleSpinBox::valueChanged, &window,
@@ -466,7 +541,7 @@ int main(int argc, char *argv[])
         {
             if (!cachedJob.isEmpty())
                 window.statusBar()->showMessage(
-                    "Linewidth changed. Click Apply linewidth.");
+                    "Linewidth changed. Updating cached spectrum...");
         });
 
     SSSet loadedSet{};
@@ -528,6 +603,39 @@ int main(int argc, char *argv[])
         window.statusBar()->showMessage(
             "Calculation output: " + QDir::toNativeSeparators(root));
     });
+
+    // Complete the image-export controls for the shared plot renderer.
+    QObject::connect(saveImage, &QPushButton::clicked, &window,
+        [=, &window, &cachedJob]() {
+            if (!spectrum->hasSpectrum())
+                return;
+            QFileDialog dialog(&window, "Save spectrum image");
+            dialog.setAcceptMode(QFileDialog::AcceptSave);
+            dialog.setNameFilters({"SVG vector image (*.svg)", "PNG raster image (*.png)"});
+            dialog.selectNameFilter("SVG vector image (*.svg)");
+            dialog.setDefaultSuffix("svg");
+            dialog.setDirectory(cachedJob.isEmpty() ? QDir::homePath() : cachedJob);
+            dialog.selectFile("spectrum");
+            QObject::connect(&dialog, &QFileDialog::filterSelected, &dialog,
+                [&dialog](const QString &filter) {
+                    dialog.setDefaultSuffix(filter.startsWith("PNG") ? "png" : "svg");
+                });
+            if (dialog.exec() != QDialog::Accepted || dialog.selectedFiles().isEmpty())
+                return;
+            const QString path = dialog.selectedFiles().first();
+            const QString suffix = QFileInfo(path).suffix().toLower();
+            if (suffix != "svg" && suffix != "png") {
+                QMessageBox::warning(&window, "Image export",
+                    "Use the .svg or .png filename extension.");
+                return;
+            }
+            const QString error = spectrum->savePlot(path, suffix == "svg");
+            if (!error.isEmpty())
+                QMessageBox::warning(&window, "Image export failed", error);
+            else
+                window.statusBar()->showMessage("Image saved: " +
+                    QDir::toNativeSeparators(path));
+        });
 
     auto *openAction = fileMenu->addAction("&Open...");
     openAction->setShortcut(QKeySequence::Open);
@@ -663,22 +771,7 @@ int main(int argc, char *argv[])
 
         s.fwhm_hz = width->value();
 
-        auto readCell = [](QTableWidget *table,
-                           int row, int col, double &value)
-        {
-            auto *item = table->item(row, col);
-
-            if (!item)
-                return false;
-
-            QString text = item->text().trimmed();
-            text.replace(',', '.');
-
-            bool ok = false;
-            value = text.toDouble(&ok);
-
-            return ok && std::isfinite(value);
-        };
+        const auto &readCell = readModelCell;
 
         unsigned count = s.model.nspins;
 
@@ -904,7 +997,7 @@ int main(int argc, char *argv[])
         left->setEnabled(true);
         fileMenu->setEnabled(true);
         settingsMenu->setEnabled(true);
-        rebroaden->setEnabled(!cachedJob.isEmpty());
+        updateCalculateLabel();
         windowControls->setEnabled(!cachedJob.isEmpty());
         componentBar->setEnabled(!cachedJob.isEmpty());
     };
@@ -912,6 +1005,16 @@ int main(int argc, char *argv[])
 
     auto *render = new QProcess(&window);
     render->setProcessChannelMode(QProcess::MergedChannels);
+
+    auto *autoPreviewTimer = new QTimer(&window);
+    autoPreviewTimer->setSingleShot(true);
+    autoPreviewTimer->setInterval(150);
+
+    auto previewCurrent = [=, &cachedJob]() {
+        return !cachedJob.isEmpty() && spectrum->hasSpectrum()
+            && render->property("displayedJob").toString() == cachedJob
+            && render->property("displayedPlotKey").toString() == plotKey();
+    };
 
     auto renderLog = [=]()
     {
@@ -937,6 +1040,7 @@ int main(int argc, char *argv[])
 
         if (!ok) {
             componentBar->hide();
+            saveImage->setEnabled(false);
             spectrum->setText(
                 "Calculation completed\n\nPreview unavailable:\n" + message);
         }
@@ -1048,8 +1152,11 @@ int main(int argc, char *argv[])
 
                 render->setProperty("displayedWindowKey",
                     render->property("requestWindowKey"));
+                render->setProperty("displayedJob",render->property("requestJob"));
+                render->setProperty("displayedPlotKey",render->property("requestPlotKey"));
                 spectrum->setWindowPanEnabled(render->property("localWindow").toBool());
                 rebuildComponents(labels, colors);
+                saveImage->setEnabled(true);
                 if (grouped)
                     runLog->appendPlainText(
                         "Group grids verified; signed interference calculated. "
@@ -1330,6 +1437,8 @@ int main(int argc, char *argv[])
                 (grouped ? QString(" | Group components") : QString()));
 
         render->setProperty("requestWindowKey", windowKey);
+        render->setProperty("requestJob",jobDir);
+        render->setProperty("requestPlotKey",plotKey());
         render->setProperty("keepZoom", retain &&
             render->property("displayedWindowKey").toString() == windowKey);
 
@@ -1534,7 +1643,7 @@ int main(int argc, char *argv[])
 
     QObject::connect(
         process, &QProcess::finished, &window,
-        [=, &window, &cachedJob](
+        [=, &window, &cachedJob, &cachedPhysicsKey](
             int code, QProcess::ExitStatus status)
         {
             appendOutput();
@@ -1551,6 +1660,7 @@ int main(int argc, char *argv[])
                 code == 0 && valid)
             {
                 cachedJob = process->workingDirectory();
+                cachedPhysicsKey = process->property("physicsKey").toString();
                 startPreview(cachedJob, 0);
             }
             else
@@ -1579,10 +1689,26 @@ int main(int argc, char *argv[])
 
     QObject::connect(
         calculate, &QPushButton::clicked, &window,
-        [=, &window, &cachedJob]()
+        [=, &window, &cachedJob, &cachedPhysicsKey]()
         {
-            if (process->state() != QProcess::NotRunning)
+            if (process->state() != QProcess::NotRunning ||
+                render->state() != QProcess::NotRunning)
                 return;
+            autoPreviewTimer->stop();
+
+            // Route the single action according to the actual model and
+            // the last successful calculation, before allocating a job.
+            invalidateSpectrum();
+            const QString key = physicsKey();
+            if (!key.isEmpty() && key == cachedPhysicsKey &&
+                !cachedJob.isEmpty() &&
+                QFileInfo(QDir(cachedJob).filePath("spectrum.ssp")).isFile()) {
+                if (previewCurrent())
+                    window.statusBar()->showMessage("Spectrum is up to date");
+                else
+                    startPreview(cachedJob, width->value());
+                return;
+            }
 
             if (n->value() > 6)
             {
@@ -1667,12 +1793,15 @@ int main(int argc, char *argv[])
             }
 
             cachedJob.clear();
-            rebroaden->setEnabled(false);
+            cachedPhysicsKey.clear();
+            updateCalculateLabel();
             componentBar->hide();
+            saveImage->setEnabled(false);
 
             job.setAutoRemove(false);
 
             process->setWorkingDirectory(job.path());
+            process->setProperty("physicsKey",key);
             process->setProperty("groupCount", groupCount);
             if (natural)
             {
@@ -1712,38 +1841,12 @@ int main(int argc, char *argv[])
             process->start();
         });
 
-    QObject::connect(
-        rebroaden, &QPushButton::clicked, &window,
-        [=, &cachedJob]()
-        {
-            if (cachedJob.isEmpty() ||
-                render->state() != QProcess::NotRunning ||
-                process->state() != QProcess::NotRunning)
-                return;
-
-            startPreview(cachedJob, width->value());
-        });
-
-    auto applyWindowNow = [=, &cachedJob]()
-    {
-        if (cachedJob.isEmpty() ||
-            render->state() != QProcess::NotRunning ||
-            process->state() != QProcess::NotRunning)
-            return;
-
-        startPreview(cachedJob, width->value());
-    };
-
-
     width->setKeyboardTracking(false);
 
-    auto *autoPreviewTimer = new QTimer(&window);
-    autoPreviewTimer->setSingleShot(true);
-    autoPreviewTimer->setInterval(150);
-
-    auto canPreview = [=, &cachedJob]()
+    auto canPreview = [=, &cachedJob, &cachedPhysicsKey]()
     {
         return !cachedJob.isEmpty()
+            && physicsKey() == cachedPhysicsKey
             && left->isEnabled()
             && windowControls->isEnabled()
             && process->state() == QProcess::NotRunning
@@ -1781,10 +1884,10 @@ int main(int argc, char *argv[])
 
     QObject::connect(
         autoPreviewTimer, &QTimer::timeout,
-        &window, [=]()
+        &window, [=, &cachedJob]()
         {
-            if (canPreview())
-                applyWindowNow();
+            if (canPreview() && !previewCurrent())
+                startPreview(cachedJob, width->value());
         });
 
     QObject::connect(
@@ -1817,12 +1920,8 @@ int main(int argc, char *argv[])
                 requestPreview();
         });
 
-    for (auto *button : {calculate, rebroaden})
-    {
-        QObject::connect(
-            button, &QPushButton::pressed,
-            autoPreviewTimer, &QTimer::stop);
-    }
+    QObject::connect(calculate, &QPushButton::pressed,
+                     autoPreviewTimer, &QTimer::stop);
 
     window.statusBar()->showMessage("Ready");
     window.show();
