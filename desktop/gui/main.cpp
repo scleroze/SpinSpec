@@ -13,6 +13,14 @@
 #include <cstring>
 #include <utility>
 #include <QSet>
+#include <QStorageInfo>
+#include "resource_estimate.h"
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 class MainWindow : public QMainWindow
 {
@@ -1898,14 +1906,6 @@ int main(int argc, char *argv[])
                 return;
             }
 
-            if (n->value() > 6)
-            {
-                QMessageBox::information(
-                    &window, "Test mode",
-                    "Use up to 6 spins for this initial test.");
-                return;
-            }
-
             QString engine = QDir(
                 QCoreApplication::applicationDirPath())
                 .absoluteFilePath("../spinspec.exe");
@@ -1954,21 +1954,41 @@ int main(int argc, char *argv[])
             if (!saveModel(false, input))
                 return;
 
-            // Derive the partition from the actual saved model, not from
-            // potentially stale display cells. Natural mixtures keep their
-            // existing calculation path until grouped mixtures are tested.
+            // Use the same saved model for the calculation, group
+            // partition and preflight resource estimate.
+            SSSet snapshot{};
+            char error[2048] = {};
+            const QByteArray encoded = QFile::encodeName(input);
+            if (ss_set_read(encoded.constData(), &snapshot,
+                            error, sizeof(error)) != 0) {
+                QMessageBox::critical(&window,"Invalid model",
+                                      QString::fromLocal8Bit(error));
+                return;
+            }
+
             int groupCount = 0;
             QStringList ids;
-            if (!natural && groupResolved->isChecked()) {
-                SSSet snapshot{};
-                char error[2048] = {};
-                const QByteArray encoded = QFile::encodeName(input);
-                if (ss_set_read(encoded.constData(), &snapshot,
-                                error, sizeof(error)) != 0) {
-                    QMessageBox::critical(&window, "Invalid model",
-                                          QString::fromLocal8Bit(error));
+            bool reducedIsotope = false;
+            if (natural) {
+                int sites = 0;
+                for (unsigned i=0; i<snapshot.model.nspins; ++i) {
+                    int id = ssIsotopeIndex(snapshot.model.gamma_mhz_t[i]);
+                    if (id < 0) {
+                        QMessageBox::warning(&window,"Unsupported isotope",
+                            "Use fully enriched mode for custom gamma.");
+                        return;
+                    }
+                    if (id == SS_C13 || id == SS_SI29)
+                        ++sites;
+                }
+                if (sites > 1) {
+                    QMessageBox::warning(&window,"Isotope composition",
+                        "Natural abundance currently supports only one variable C/Si site.");
                     return;
                 }
+                reducedIsotope = sites == 1;
+            }
+            if (!natural && groupResolved->isChecked()) {
                 const auto groups = ssSuggestGroups(snapshot.model);
                 if (groups.empty()) {
                     QMessageBox::critical(&window, "Invalid model",
@@ -1978,6 +1998,93 @@ int main(int argc, char *argv[])
                 groupCount = *std::max_element(groups.begin(), groups.end()) + 1;
                 for (int id : groups)
                     ids.append(QString::number(id));
+            }
+
+            const auto estimate = ssestimate::estimate(
+                snapshot.model.nspins,unsigned(groupCount),reducedIsotope);
+            const auto gib = [](std::uint64_t bytes) {
+                return QString::number(double(bytes)/ssestimate::GiB,'f',2);
+            };
+            const auto duration = [](double seconds) -> QString {
+                if (seconds < 1.0)
+                    return "< 1 s";
+                if (seconds < 60.0)
+                    return QString("~%1 s").arg(std::ceil(seconds),0,'f',0);
+                if (seconds < 3600.0)
+                    return QString("~%1 min").arg(seconds/60.0,0,'f',1);
+                return QString("~%1 h").arg(seconds/3600.0,0,'f',1);
+            };
+            QStorageInfo storage(job.path());
+            storage.refresh();
+            const qint64 freeDisk = storage.bytesAvailable();
+            if (!storage.isValid() || !storage.isReady() ||
+                storage.isReadOnly() || freeDisk < 0 ||
+                std::uint64_t(freeDisk) < estimate.diskTarget) {
+                QMessageBox::warning(&window,"Insufficient disk space",
+                    QString("Conservative free-space requirement: %1 GiB.\n"
+                            "Available: %2.\n"
+                            "Choose a larger writable output volume in Settings.")
+                        .arg(gib(estimate.diskTarget))
+                        .arg(freeDisk < 0 ? QString("unknown") :
+                             gib(std::uint64_t(freeDisk))+" GiB"));
+                return;
+            }
+
+            QString ramAvailable = "Unknown";
+#ifdef Q_OS_WIN
+            MEMORYSTATUSEX memory{};
+            memory.dwLength = sizeof(memory);
+            if (GlobalMemoryStatusEx(&memory)) {
+                const auto physical = std::uint64_t(memory.ullAvailPhys);
+                const auto commit = std::uint64_t(memory.ullAvailPageFile);
+                ramAvailable = gib(physical)+" GiB";
+                if (physical < estimate.availableRamTarget ||
+                    commit < estimate.availableRamTarget) {
+                    QMessageBox::warning(&window,"Insufficient available memory",
+                        QString("Recommended available memory: %1 GiB.\n"
+                                "Available physical RAM: %2 GiB.\n"
+                                "Available commit: %3 GiB.\n"
+                                "Close other applications or reduce the spin count.")
+                            .arg(gib(estimate.availableRamTarget))
+                            .arg(gib(physical)).arg(gib(commit)));
+                    return;
+                }
+            }
+#endif
+            const QString estimateText = QString(
+                "Spins: %1 | Hilbert dimension: %2 | Largest block: %3\n"
+                "Observer passes: %4 | Isotopologues: %5\n"
+                "Candidate transitions per primary pass: %6\n"
+                "Indicative engine time: %7\n"
+                "Estimated engine peak allocation: %8 GiB\n"
+                "Recommended available RAM: %9 GiB (available: %10)\n"
+                "Conservative disk budget: %11 GiB (available: %12 GiB)")
+                .arg(snapshot.model.nspins)
+                .arg(qulonglong(estimate.primary.dimension))
+                .arg(qulonglong(estimate.primary.largestBlock))
+                .arg(estimate.observerPasses)
+                .arg(estimate.isotopologues)
+                .arg(qulonglong(estimate.primary.candidates))
+                .arg(duration(estimate.seconds))
+                .arg(gib(estimate.primary.engineBytes))
+                .arg(gib(estimate.availableRamTarget))
+                .arg(ramAvailable)
+                .arg(gib(estimate.diskTarget))
+                .arg(gib(std::uint64_t(freeDisk)));
+
+            if (snapshot.model.nspins >= 13 || estimate.seconds >= 10.0) {
+                const auto answer = QMessageBox::question(&window,
+                    "Large spin-system calculation",
+                    estimateText +
+                    "\n\nApproximate engine time calibrated to previous four-thread "
+                    "development-PC runs; actual time may differ substantially. "
+                    "Spectrum rendering is additional. No cancellation control yet.\n\n"
+                    "Start calculation?",
+                    QMessageBox::Yes | QMessageBox::No,QMessageBox::No);
+                if (answer != QMessageBox::Yes) {
+                    timings->overall.invalidate();
+                    return;
+                }
             }
 
             cachedJob.clear();
@@ -2010,12 +2117,17 @@ int main(int argc, char *argv[])
             auto env = QProcessEnvironment::systemEnvironment();
             env.insert("OPENBLAS_NUM_THREADS", "4");
             env.insert("OMP_NUM_THREADS", "4");
+            // The preflight budget assumes the production 64 MiB
+            // run buffer, not the test-only environment override.
+            env.remove("SPINSPEC_RUN_RECORDS");
             process->setProcessEnvironment(env);
 
             enginePending.clear();
             process->setProperty("progressIsotopologue",QString());
             runLog->clear();
             runLog->appendPlainText("Output: " + job.path());
+            runLog->appendPlainText(estimateText);
+            runLog->appendPlainText("Time estimate is heuristic; rendering is additional.");
             if (groupCount > 0)
                 runLog->appendPlainText("Observer groups: " + ids.join(", "));
 
@@ -2030,6 +2142,10 @@ int main(int argc, char *argv[])
             windowControls->setEnabled(false);
             componentBar->setEnabled(false);
 
+            // Do not count time spent considering the confirmation
+            // dialog as quantum computation time.
+            if (snapshot.model.nspins >= 13 || estimate.seconds >= 10.0)
+                timings->overall.restart();
             logTime("Job preparation before engine start",timings->overall);
             timings->engine.start();
             process->start();
