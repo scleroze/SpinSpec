@@ -139,6 +139,13 @@ static int write_grid(
  * Lorentzian wings are evaluated at both window endpoints and linearly
  * interpolated, with a pointwise absolute error bound. */
 #define WINDOW_MAX_NODES 2000000u
+#define DIRECT_MAX_PAIRS 4096u
+#define DIRECT_MAX_EVALUATIONS UINT64_C(4000000)
+
+typedef struct {
+    double frequency;
+    double strength;
+} DirectLine;
 
 typedef struct {
     double left, right, step, fwhm, padded_span;
@@ -158,7 +165,7 @@ static int parse_finite(const char *text, double *value)
 }
 
 static int init_window(Window *w, SSFrequencyGrid *g,
-                       double requested_step, double guard)
+                       double requested_step, double guard, int direct)
 {
     double span = w->right - w->left;
     if (w->left < 0.0 || !isfinite(span) || span <= 0.0 ||
@@ -182,6 +189,11 @@ static int init_window(Window *w, SSFrequencyGrid *g,
         fprintf(stderr, "Step below frequency precision\n");
         return -1;
     }
+
+    // Direct summation needs only the requested output grid. All
+    // positive-frequency transitions contribute, even distant ones.
+    if (direct)
+        return 0;
 
     double p = ceil(guard / w->step);
     if (!isfinite(p) || p < 1.0 ||
@@ -307,6 +319,54 @@ done:
     return result;
 }
 
+/* Exact Lorentzian evaluation at the requested sample frequencies.
+ * There is no transition binning, FFT or far-wing approximation. */
+static int write_direct(FILE *out, const Window *w,
+                        const DirectLine *lines, size_t count, double ac)
+{
+    Accumulator sum = {0};
+    for (size_t k = 0; k < count; ++k)
+        add(&sum, lines[k].strength);
+    if (!matches(sum.sum, ac))
+        return -1;
+
+    double half = w->fwhm/2.0;
+    double pi = acos(-1.0);
+    if (half <= 0.0 || fprintf(out, "frequency_hz,intensity\n") < 0)
+        return -1;
+
+    double previous = -1.0;
+    double peak = 0.0;
+    for (size_t i = 0; i <= w->intervals; ++i) {
+        double f = i == w->intervals ? w->right : w->left+i*w->step;
+        if (!isfinite(f) || f <= previous)
+            return -1;
+        Accumulator y = {0};
+        for (size_t k = 0; k < count; ++k) {
+            double d = hypot(f-lines[k].frequency,half);
+            double value = (lines[k].strength/pi)*((half/d)/d);
+            if (!isfinite(value) || value < 0.0)
+                return -1;
+            add(&y,value);
+        }
+        if (!isfinite(y.sum) ||
+            fprintf(out,"%.17g,%.17g\n",f,y.sum) < 0)
+            return -1;
+        previous = f;
+        peak = fmax(peak,y.sum);
+    }
+
+    puts("\nRendering method: direct Lorentzian summation");
+    printf("Local window: %.12g .. %.12g Hz\n",w->left,w->right);
+    printf("Grid step: %.12g Hz\n",w->step);
+    printf("Exported points: %zu\n",w->intervals+1);
+    printf("Nonzero AC transitions: %zu\n",count);
+    printf("Maximum intensity: %.15g (strength/Hz)\n",peak);
+    puts("Direct AC strength conservation: PASSED");
+    puts("DC excluded; area-normalized Lorentzian");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     setlocale(LC_NUMERIC, "C");
@@ -316,6 +376,8 @@ int main(int argc, char **argv)
 
     int window_mode = (argc == 8 || argc == 9) &&
                       strcmp(argv[2], "--window") == 0;
+    int direct_mode = window_mode && argc == 9 &&
+                      strcmp(argv[8], "--direct") == 0;
 
     if ((argc != 2 && argc != 3 && !grid_mode && !window_mode) ||
         (argc == 3 && (strcmp(argv[2], "--window") == 0 ||
@@ -323,7 +385,7 @@ int main(int argc, char **argv)
         fprintf(stderr,
             "Usage: %s input.ssp [output.csv]\n"
             "       %s input.ssp --grid step output.grid.csv [max_hz]\n"
-            "       %s input.ssp --window left right step fwhm output.csv [guard]\n",
+            "       %s input.ssp --window left right step fwhm output.csv [guard | --direct]\n",
             argv[0], argv[0], argv[0]);
 
         return EXIT_FAILURE;
@@ -333,6 +395,8 @@ int main(int argc, char **argv)
     FILE *out = NULL;
 
     Level *levels = NULL;
+    DirectLine *direct_lines = NULL;
+    size_t direct_count = 0;
     SSFrequencyGrid grid = {0};
 
     double grid_step = 0.0;
@@ -348,7 +412,7 @@ int main(int argc, char **argv)
             parse_finite(argv[4], &window.right) != 0 ||
             parse_finite(argv[5], &grid_step) != 0 ||
             parse_finite(argv[6], &window.fwhm) != 0 ||
-            (argc == 9 && parse_finite(argv[8], &guard) != 0)) {
+            (argc == 9 && !direct_mode && parse_finite(argv[8], &guard) != 0)) {
             fprintf(stderr, "Invalid local-window parameters\n");
             return EXIT_FAILURE;
         }
@@ -477,8 +541,19 @@ int main(int argc, char **argv)
         goto cleanup;
 
     if (window_mode) {
-        if (init_window(&window, &grid, grid_step, guard) != 0)
+        if (init_window(&window, &grid, grid_step, guard, direct_mode) != 0)
             goto cleanup;
+        if (direct_mode) {
+            if (pair_count > DIRECT_MAX_PAIRS ||
+                pair_count > DIRECT_MAX_EVALUATIONS/(window.intervals+1)) {
+                fprintf(stderr, "Direct rendering work limit exceeded; use FFT window mode\n");
+                goto cleanup;
+            }
+            direct_lines = calloc(pair_count ? (size_t)pair_count : 1,
+                                  sizeof(*direct_lines));
+            if (!direct_lines)
+                goto cleanup;
+        }
     } else if (grid_mode) {
 
         /* A caller may supply the maximum frequency of actual nonzero
@@ -597,6 +672,12 @@ int main(int argc, char **argv)
 
                     add(&ac_moment,
                         frequency * strength);
+                } else if (direct_mode) {
+                    if (strength > 0.0) {
+                        direct_lines[direct_count].frequency = frequency;
+                        direct_lines[direct_count].strength = strength;
+                        direct_count++;
+                    }
                 } else if (window_mode) {
                     if (window_add(&window, &grid, frequency, strength) != 0)
                         goto cleanup;
@@ -635,7 +716,10 @@ int main(int argc, char **argv)
             goto cleanup;
         }
         output_created = 1;
-        if (write_window(out, &window, &grid, ac.sum) != 0)
+        if (direct_mode) {
+            if (write_direct(out, &window, direct_lines, direct_count, ac.sum) != 0)
+                goto cleanup;
+        } else if (write_window(out, &window, &grid, ac.sum) != 0)
             goto cleanup;
     } else if (grid_mode) {
 
@@ -682,6 +766,7 @@ cleanup:
         fclose(out);
 
     free(levels);
+    free(direct_lines);
     ss_grid_free(&grid);
 
     if (result != EXIT_SUCCESS) {
