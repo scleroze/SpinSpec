@@ -1,4 +1,5 @@
 #include <QTimer>
+#include <QElapsedTimer>
 #include <QtWidgets>
 #include <cmath>
 #include "spectrum_view.h"
@@ -974,6 +975,22 @@ int main(int argc, char *argv[])
         &window, &QWidget::close);
 
 
+    // Wall-clock profiling of the complete user-facing calculation.
+    // Engine-reported time does not include process startup, file
+    // preparation, spectrum rendering or loading the plot into Qt.
+    struct CalculationTiming {
+        QElapsedTimer overall;
+        QElapsedTimer engine;
+        QElapsedTimer preview;
+        QElapsedTimer child;
+    } timing;
+    auto *timings = &timing;
+    auto logTime = [=](const QString &stage, const QElapsedTimer &timer) {
+        if (timer.isValid())
+            runLog->appendPlainText(QString("[Timing] %1: %2 s")
+                .arg(stage).arg(timer.elapsed()/1000.0,0,'f',3));
+    };
+
     auto *process = new QProcess(&window);
     window.calculation = process;
 
@@ -1006,6 +1023,12 @@ int main(int argc, char *argv[])
     auto *render = new QProcess(&window);
     render->setProcessChannelMode(QProcess::MergedChannels);
 
+    auto launchRender = [=](const QString &program, const QStringList &args)
+    {
+        timings->child.start();
+        render->start(program,args);
+    };
+
     auto *autoPreviewTimer = new QTimer(&window);
     autoPreviewTimer->setSingleShot(true);
     autoPreviewTimer->setInterval(150);
@@ -1028,6 +1051,12 @@ int main(int argc, char *argv[])
     {
         restoreUi();
         window.calculation = process;
+
+        logTime("Preview total (data ready)",timings->preview);
+        timings->preview.invalidate();
+        logTime(ok ? "Total to plot ready" : "Total to preview failure",
+                timings->overall);
+        timings->overall.invalidate();
 
         if (!ok &&
             render->property("retainSpectrum").toBool() &&
@@ -1064,7 +1093,7 @@ int main(int argc, char *argv[])
         render->setProperty("groupIndex", index);
         runLog->appendPlainText(
             QString("Rendering component %1/%2").arg(index+1).arg(inputs.size()));
-        render->start(render->property("groupReader").toString(), args);
+        launchRender(render->property("groupReader").toString(), args);
     };
 
     QObject::connect(
@@ -1072,6 +1101,12 @@ int main(int argc, char *argv[])
         [=](int code, QProcess::ExitStatus status)
         {
             renderLog();
+            QString stage = QFileInfo(render->program()).fileName();
+            if (render->property("stage").toInt() == 3)
+                stage += QString(" (channel %1)")
+                    .arg(render->property("groupIndex").toInt()+1);
+            logTime(stage + " wall time",timings->child);
+            timings->child.invalidate();
 
             if (code != 0 || status != QProcess::NormalExit)
             {
@@ -1087,7 +1122,7 @@ int main(int argc, char *argv[])
                     QCoreApplication::applicationDirPath())
                     .absoluteFilePath("../grid_broaden.exe");
 
-                render->start(tool, {
+                launchRender(tool, {
                     "grid.csv",
                     render->property("fwhm").toString(),
                     "spectrum.csv",
@@ -1118,6 +1153,8 @@ int main(int argc, char *argv[])
             QStringList labels;
             QList<QColor> colors;
             bool ok = false;
+            QElapsedTimer importTimer;
+            importTimer.start();
 
             if (grouped) {
                 auto paths = render->property("groupOutputs").toStringList();
@@ -1137,6 +1174,8 @@ int main(int argc, char *argv[])
                     path, render->property("keepZoom").toBool(), scale,
                     render->property("preservePanY").toBool());
             }
+
+            logTime("Qt CSV import and component assembly",importTimer);
 
             if (ok)
                 runLog->appendPlainText(
@@ -1172,8 +1211,11 @@ int main(int argc, char *argv[])
         render, &QProcess::errorOccurred, &window,
         [=](QProcess::ProcessError error)
         {
-            if (error == QProcess::FailedToStart)
+            if (error == QProcess::FailedToStart) {
+                logTime("Renderer failed to start",timings->child);
+                timings->child.invalidate();
                 finishPreview(render->errorString(), false);
+            }
         });
 
     auto startPreview = [=, &window](
@@ -1181,6 +1223,9 @@ int main(int argc, char *argv[])
     {
         render->setProperty("preservePanY", fromPan);
         bool initial = requestedFwhm <= 0;
+        if (!initial || !timings->overall.isValid())
+            timings->overall.start();
+        timings->preview.start();
         bool retain = !initial && spectrum->hasSpectrum();
         render->setProperty("retainSpectrum", retain);
         render->setProperty("keepZoom", false);
@@ -1576,6 +1621,7 @@ int main(int argc, char *argv[])
         render->setProperty("stage",
             grouped ? 3 : ((local || mixed) ? 2 : (reuseGrid ? 1 : 0)));
         render->setProperty("fwhm", num(fwhm));
+        logTime("Preview preparation (model, range, files)",timings->preview);
 
         if (grouped)
         {
@@ -1611,7 +1657,7 @@ int main(int argc, char *argv[])
             }
             runLog->appendPlainText(
                 "Natural abundance: rendering both cached components");
-            render->start(mixer, {
+            launchRender(mixer, {
                 "window", localReader, jobDir,
                 num(lo), num(hi), num(step), num(fwhm), "spectrum.csv"
             });
@@ -1620,7 +1666,7 @@ int main(int argc, char *argv[])
         {
             runLog->appendPlainText(QString("Local window: %1 .. %2 Hz")
                                     .arg(num(lo)).arg(num(hi)));
-            render->start(localReader, {
+            launchRender(localReader, {
                 QDir(jobDir).filePath("spectrum.ssp"),
                 "--window", num(lo), num(hi), num(step), num(fwhm),
                 "spectrum.csv"
@@ -1629,12 +1675,12 @@ int main(int argc, char *argv[])
         else if (reuseGrid)
         {
             runLog->appendPlainText("Reusing existing frequency grid");
-            render->start(broadener, {oldGrid, num(fwhm), "spectrum.csv",
+            launchRender(broadener, {oldGrid, num(fwhm), "spectrum.csv",
                                       "--right-margin"});
         }
         else
         {
-            render->start(reader, {
+            launchRender(reader, {
                 QDir(jobDir).filePath("spectrum.ssp"),
                 "--grid", num(step), "grid.csv", num(span)
             });
@@ -1647,6 +1693,8 @@ int main(int argc, char *argv[])
             int code, QProcess::ExitStatus status)
         {
             appendOutput();
+            logTime("Engine process wall time (including startup)",timings->engine);
+            timings->engine.invalidate();
 
             QString path = QDir(process->workingDirectory())
                 .filePath("spectrum.ssp");
@@ -1666,6 +1714,8 @@ int main(int argc, char *argv[])
             else
             {
                 restoreUi();
+                logTime("Total to calculation failure",timings->overall);
+                timings->overall.invalidate();
                 spectrum->setText("Calculation failed");
                 window.statusBar()->showMessage(
                     "Calculation failed. See log.");
@@ -1681,6 +1731,9 @@ int main(int argc, char *argv[])
             if (error == QProcess::FailedToStart)
             {
                 restoreUi();
+                logTime("Engine failed to start",timings->engine);
+                timings->engine.invalidate();
+                timings->overall.invalidate();
                 window.statusBar()->showMessage(
                     "Cannot start calculation");
                 spectrum->setText("Cannot start calculation");
@@ -1695,6 +1748,7 @@ int main(int argc, char *argv[])
                 render->state() != QProcess::NotRunning)
                 return;
             autoPreviewTimer->stop();
+            timings->overall.start();
 
             // Route the single action according to the actual model and
             // the last successful calculation, before allocating a job.
@@ -1703,9 +1757,10 @@ int main(int argc, char *argv[])
             if (!key.isEmpty() && key == cachedPhysicsKey &&
                 !cachedJob.isEmpty() &&
                 QFileInfo(QDir(cachedJob).filePath("spectrum.ssp")).isFile()) {
-                if (previewCurrent())
+                if (previewCurrent()) {
                     window.statusBar()->showMessage("Spectrum is up to date");
-                else
+                    timings->overall.invalidate();
+                } else
                     startPreview(cachedJob, width->value());
                 return;
             }
@@ -1838,6 +1893,8 @@ int main(int argc, char *argv[])
             windowControls->setEnabled(false);
             componentBar->setEnabled(false);
 
+            logTime("Job preparation before engine start",timings->overall);
+            timings->engine.start();
             process->start();
         });
 
