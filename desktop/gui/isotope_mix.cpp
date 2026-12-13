@@ -263,7 +263,7 @@ static bool combine(const QString &presentPath, const QString &absentPath,
 
 static int window(const QStringList &args)
 {
-    // args = executable, window, reader, jobDir, lo, hi, step, fwhm, output
+    // args = executable, window, reader, jobDir, lo, hi, step, fwhm, output [--overview]
     const QString reader = args[2];
     const QDir root(args[3]);
     const QDir preview(QDir::currentPath());
@@ -296,6 +296,8 @@ static int window(const QStringList &args)
         QStringList cmd{input};
         cmd.append(common);
         cmd.append(target);
+        if (args.size() == 10)
+            cmd.append("--overview");
         return run(reader, cmd, preview.path());
     };
     if (!render(root.filePath("spectrum.ssp"), a) ||
@@ -316,7 +318,8 @@ int main(int argc, char **argv)
     const QStringList args = app.arguments();
     if (args.size() == 3 && args[1] == "calculate")
         return calculate(args[2]);
-    if (args.size() == 9 && args[1] == "window")
+    if (args.size() >= 9 && args[1] == "window" &&
+        (args.size() == 9 || (args.size() == 10 && args[9] == "--overview")))
         return window(args);
-    return fail("Usage: SpinSpecIsotopeMix calculate engine | window reader jobDir lo hi step fwhm output.csv");
+    return fail("Usage: SpinSpecIsotopeMix calculate engine | window reader jobDir lo hi step fwhm output.csv [--overview]");
 }
