@@ -5,6 +5,7 @@
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QTemporaryDir>
+#include <QSettings>
 #include <QCloseEvent>
 #include <QTextCursor>
 #include <QtEndian>
@@ -472,6 +473,61 @@ int main(int argc, char *argv[])
     QString loadedPath;
 
     auto *fileMenu = window.menuBar()->addMenu("&File");
+    auto *settingsMenu = window.menuBar()->addMenu("&Settings");
+
+    // Keep the output root outside the model, in per-user settings.
+    // Preserve the established F: directory when it exists; never
+    // silently redirect a potentially large calculation to another disk.
+    auto *preferences = new QSettings("SpinSpec", "SpinSpecDesktop", &window);
+    const QString outputKey = "calculation/outputDirectory";
+    const QString defaultRoot = QDir("F:/SpinSpec-results").exists()
+        ? QString("F:/SpinSpec-results") : QString();
+    auto outputRoot = [=]() {
+        return preferences->value(outputKey, defaultRoot).toString();
+    };
+
+    auto *currentOutput = settingsMenu->addAction(QString());
+    currentOutput->setEnabled(false);
+    auto *chooseOutput = settingsMenu->addAction("Calculation output directory...");
+    QObject::connect(settingsMenu, &QMenu::aboutToShow, &window, [=]() {
+        QString root = outputRoot();
+        QString label = root.isEmpty() ? QString("Not configured") :
+            QDir::toNativeSeparators(root);
+        if (!root.isEmpty() && !QFileInfo(root).isDir())
+            label += " (unavailable)";
+        label.replace("&", "&&");
+        currentOutput->setText("Current: " + label);
+    });
+    QObject::connect(chooseOutput, &QAction::triggered, &window, [=, &window]() {
+        QString initial = outputRoot();
+        if (initial.isEmpty() || !QFileInfo(initial).isDir())
+            initial = QDir::homePath();
+
+        const QString selected = QFileDialog::getExistingDirectory(
+            &window, "Calculation output directory", initial);
+        if (selected.isEmpty())
+            return;
+
+        const QString root = QDir::cleanPath(QDir(selected).absolutePath());
+        // Verify actual ability to create a job directory, not only
+        // advertised filesystem permissions. Remove only this probe.
+        QTemporaryDir probe(QDir(root).filePath(".spinspec-probe-XXXXXX"));
+        if (!probe.isValid()) {
+            QMessageBox::warning(&window, "Output directory unavailable",
+                QDir::toNativeSeparators(root) + "\n" + probe.errorString());
+            return;
+        }
+
+        preferences->setValue(outputKey, root);
+        preferences->sync();
+        if (preferences->status() != QSettings::NoError) {
+            QMessageBox::warning(&window, "Settings",
+                "Cannot save the output directory permanently.");
+            return;
+        }
+        window.statusBar()->showMessage(
+            "Calculation output: " + QDir::toNativeSeparators(root));
+    });
 
     auto *openAction = fileMenu->addAction("&Open...");
     openAction->setShortcut(QKeySequence::Open);
@@ -847,6 +903,7 @@ int main(int argc, char *argv[])
     {
         left->setEnabled(true);
         fileMenu->setEnabled(true);
+        settingsMenu->setEnabled(true);
         rebroaden->setEnabled(!cachedJob.isEmpty());
         windowControls->setEnabled(!cachedJob.isEmpty());
         componentBar->setEnabled(!cachedJob.isEmpty());
@@ -1398,6 +1455,7 @@ int main(int argc, char *argv[])
 
         left->setEnabled(false);
         fileMenu->setEnabled(false);
+        settingsMenu->setEnabled(false);
         windowControls->setEnabled(false);
         componentBar->setEnabled(false);
         if (!retain)
@@ -1554,17 +1612,17 @@ int main(int argc, char *argv[])
                 return;
             }
 
-            QString initialDir = "F:/SpinSpec-results";
-
-            if (!QDir(initialDir).exists())
-                initialDir = QDir::currentPath();
-
-            QString root = QFileDialog::getExistingDirectory(
-                &window, "Select calculation output directory",
-                initialDir);
-
-            if (root.isEmpty())
+            const QString root = outputRoot();
+            if (root.isEmpty() || !QDir::isAbsolutePath(root) ||
+                !QFileInfo(root).isDir())
+            {
+                QMessageBox::warning(&window, "Output directory unavailable",
+                    "Choose an existing calculation output directory in "
+                    "Settings > Calculation output directory...\n\n"
+                    "Current: " + (root.isEmpty() ? QString("Not configured") :
+                                  QDir::toNativeSeparators(root)));
                 return;
+            }
 
             QTemporaryDir job(
                 QDir(root).filePath("spinspec-XXXXXX"));
@@ -1647,6 +1705,7 @@ int main(int argc, char *argv[])
 
             left->setEnabled(false);
             fileMenu->setEnabled(false);
+            settingsMenu->setEnabled(false);
             windowControls->setEnabled(false);
             componentBar->setEnabled(false);
 
