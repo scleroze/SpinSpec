@@ -4,6 +4,9 @@
 #include <QMouseEvent>
 #include <QWheelEvent>
 #include <QPainterPath>
+#include <QSvgGenerator>
+#include <QSaveFile>
+#include <QImageWriter>
 #include <cmath>
 #include <algorithm>
 #include <utility>
@@ -437,6 +440,63 @@ public:
         return true;
     }
 
+    // Export the current axes and visible components, not a screenshot
+    // of the widget. SVG contains painter paths and text; PNG uses a
+    // three-times supersampled canvas with 300 dpi metadata.
+    QString savePlot(const QString &path, bool svg)
+    {
+        if (!hasSpectrum() || drag != None || beyondSamples())
+            return "No complete spectrum view to export.";
+        const QSize canvas(1200,750);
+        QSaveFile file(path);
+        if (!file.open(QIODevice::WriteOnly))
+            return file.errorString();
+
+        if (svg) {
+            QSvgGenerator generator;
+            generator.setOutputDevice(&file);
+            generator.setSize(canvas);
+            generator.setViewBox(QRect(QPoint(0,0),canvas));
+            generator.setResolution(96);
+            generator.setTitle(curveLabel);
+            generator.setDescription(
+                "SpinSpec Desktop; current frequency and intensity axes; visible AC components.");
+            QPainter p;
+            if (!p.begin(&generator))
+                return "Cannot initialize SVG export.";
+            paintPlot(p,canvas,false,3);
+            if (!p.end())
+                return "Cannot finish SVG export.";
+        } else {
+            constexpr int factor = 3;
+            QImage image(canvas.width()*factor,canvas.height()*factor,
+                         QImage::Format_ARGB32_Premultiplied);
+            if (image.isNull())
+                return "Cannot allocate the PNG image.";
+            image.fill(Qt::white);
+            QPainter p;
+            if (!p.begin(&image))
+                return "Cannot initialize PNG export.";
+            p.scale(factor,factor);
+            paintPlot(p,canvas,false,factor);
+            if (!p.end())
+                return "Cannot finish PNG rendering.";
+            image.setDotsPerMeterX(11811);
+            image.setDotsPerMeterY(11811);
+            QImageWriter writer(&file,"png");
+            if (!writer.write(image))
+                return writer.errorString();
+        }
+
+        if (file.error() != QFileDevice::NoError)
+            return file.errorString();
+        if (file.pos() <= 0)
+            return "Image export produced no data.";
+        if (!file.commit())
+            return file.errorString();
+        return {};
+    }
+
 protected:
     void resizeEvent(QResizeEvent *event) override
     {
@@ -629,11 +689,61 @@ protected:
         }
 
         QPainter p(this);
+        paintPlot(p,size(),true,1);
+    }
 
-        p.fillRect(rect(),Qt::white);
+    void paintPlot(QPainter &p, const QSize &canvas, bool interactive,
+                   int sampleDensity)
+    {
+        p.fillRect(QRect(QPoint(0,0),canvas),Qt::white);
         p.setRenderHint(QPainter::Antialiasing);
+        p.setRenderHint(QPainter::TextAntialiasing);
 
         QRectF r = plotRect();
+        if (!interactive) {
+            // Use logical pixel fonts so that PNG supersampling and SVG
+            // resolution metadata do not alter the layout.
+            QFont exportFont = font();
+            exportFont.setPixelSize(16);
+            p.setFont(exportFont);
+
+            const double left = 112.0;
+            const double plotWidth = canvas.width()-180.0;
+            double legendX = left, legendY = 35.0;
+            const QFontMetricsF metrics(p.font());
+            const double rowHeight = std::max(24.0,metrics.height()+6.0);
+            bool hasLegend = false;
+
+            auto legendItem = [&](const QString &label, const QColor &color) {
+                const QString name = metrics.elidedText(
+                    label,Qt::ElideRight,plotWidth-50.0);
+                const double textWidth = metrics.horizontalAdvance(name);
+                const double itemWidth = 44.0+textWidth;
+                if (legendX > left && legendX+itemWidth > left+plotWidth) {
+                    legendX = left;
+                    legendY += rowHeight;
+                }
+                p.setPen(QPen(color,2.0));
+                p.drawLine(QPointF(legendX,legendY+rowHeight/2),
+                           QPointF(legendX+24,legendY+rowHeight/2));
+                p.setPen(Qt::black);
+                p.drawText(QRectF(legendX+30,legendY,textWidth+3,rowHeight),
+                           Qt::AlignLeft | Qt::AlignVCenter,name);
+                legendX += itemWidth;
+                hasLegend = true;
+            };
+
+            if (!components.isEmpty()) {
+                if (totalVisible)
+                    legendItem("Total",curveColor);
+                for (const auto &c : components)
+                    if (c.visible)
+                        legendItem(c.label,c.color);
+            }
+
+            const double top = hasLegend ? legendY+rowHeight+12 : 44;
+            r = QRectF(left,top,plotWidth,canvas.height()-top-70);
+        }
 
         if (r.width() < 40 || r.height() < 40)
             return;
@@ -681,7 +791,8 @@ protected:
                     xmin+span*t,'f',decimals));
 
             p.drawText(
-                QRectF(0,y-10,76,20),
+                QRectF(interactive ? 0.0 : 27.0,y-12,
+                       r.left()-(interactive ? 6.0 : 33.0),24),
                 Qt::AlignRight | Qt::AlignVCenter,
                 QString::number(ymin+(ymax-ymin)*t,'g',6));
         }
@@ -700,13 +811,22 @@ protected:
                    r.width(),20),
             Qt::AlignCenter,"Frequency (Hz)");
 
+        if (!interactive) {
+            p.save();
+            p.translate(18,r.center().y());
+            p.rotate(-90);
+            p.drawText(QRectF(-r.height()/2,-12,r.height(),24),
+                       Qt::AlignCenter,"Intensity (arb. units)");
+            p.restore();
+        }
+
         QString info = curveLabel;
 
-        if (drag == Pan && beyondSamples())
+        if (interactive && drag == Pan && beyondSamples())
             info = QString("Release to render %1 - %2 Hz")
                 .arg(xmin,0,'f',std::max(3,decimals))
                 .arg(xmax,0,'f',std::max(3,decimals));
-        else if (cursorVisible)
+        else if (interactive && cursorVisible)
         {
             double f = frequencyAt(cursorPos.x());
 
@@ -728,7 +848,7 @@ protected:
 
         p.drawText(
             QRectF(r.left(),5,
-                   std::max(1.0,r.width()-70),25),
+                   std::max(1.0,r.width()-(interactive ? 70 : 0)),25),
             Qt::AlignLeft | Qt::AlignVCenter,
             info);
 
@@ -778,11 +898,12 @@ protected:
             samples.append(
                 QPointF(left,sampleAt(data,left)));
 
-            int bins = std::max(1,int(r.width()));
+            int bins = std::max(1,int(r.width()*sampleDensity));
 
-            if (last-first <= 2*bins)
+            if (last-first <= 2*bins || (!interactive && last-first <= 100000))
             {
-                // At high zoom draw original samples.
+                // Keep exact samples for reasonably sized exports. For
+                // very large views preserve extrema at export resolution.
                 for (auto it=first; it!=last; ++it)
                     samples.append(*it);
             }
@@ -891,7 +1012,7 @@ protected:
         if (totalVisible)
             drawCurve(points,curveColor,components.isEmpty() ? 1.5 : 1.8);
 
-        if (cursorVisible && drag == None)
+        if (interactive && cursorVisible && drag == None)
         {
             p.setPen(QPen(
                 QColor(140,140,140),1,Qt::DashLine));
@@ -901,7 +1022,7 @@ protected:
                 QPointF(cursorPos.x(),r.bottom()));
         }
 
-        if (drag == Zoom)
+        if (interactive && drag == Zoom)
         {
 
             bool zoomX =
