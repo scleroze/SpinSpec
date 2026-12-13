@@ -14,6 +14,8 @@
 #include <utility>
 #include <QSet>
 #include <QStorageInfo>
+#include <QHelpEvent>
+#include <QToolTip>
 #include "resource_estimate.h"
 #ifdef Q_OS_WIN
 #ifndef NOMINMAX
@@ -52,6 +54,95 @@ extern "C" {
 }
 #include "spin_groups.h"
 #include "input_widgets.h"
+
+// A compact presentation of the symmetric coupling matrix.
+// Format only the painted value: EditRole and the model retain the
+// original precision, including values loaded from a .set file.
+class CompactCouplingDelegate : public QStyledItemDelegate
+{
+public:
+    explicit CompactCouplingDelegate(QObject *parent)
+        : QStyledItemDelegate(parent) {}
+
+    QWidget *createEditor(QWidget *parent, const QStyleOptionViewItem &option,
+                          const QModelIndex &index) const override
+    {
+        QWidget *editor = QStyledItemDelegate::createEditor(parent,option,index);
+        if (auto *line = qobject_cast<QLineEdit *>(editor))
+            line->setAlignment(Qt::AlignCenter);
+        return editor;
+    }
+
+    bool helpEvent(QHelpEvent *event, QAbstractItemView *view,
+                   const QStyleOptionViewItem &option,
+                   const QModelIndex &index) override
+    {
+        if (event && event->type() == QEvent::ToolTip && index.isValid() &&
+            index.row() != index.column()) {
+            QString text = QString("J(%1,%2) = %3 Hz")
+                .arg(index.row()).arg(index.column())
+                .arg(index.data(Qt::EditRole).toString());
+            if (index.row() > index.column())
+                text += "\nMirrored value; edit the upper triangle.";
+            QToolTip::showText(event->globalPos(),text,view);
+            return true;
+        }
+        return QStyledItemDelegate::helpEvent(event,view,option,index);
+    }
+
+protected:
+    void initStyleOption(QStyleOptionViewItem *option,
+                         const QModelIndex &index) const override
+    {
+        QStyledItemDelegate::initStyleOption(option,index);
+        option->displayAlignment = Qt::AlignCenter;
+
+        QString raw = index.data(Qt::EditRole).toString().trimmed();
+        raw.replace(',', '.');
+        bool ok = false;
+        const double value = raw.toDouble(&ok);
+        const bool numeric = ok && std::isfinite(value);
+        if (numeric) {
+            // Four significant digits, without trailing zeros. Scientific
+            // notation is used only if a small decimal does not fit.
+            QString label = QString::number(value == 0 ? 0.0 : value,'g',4);
+            const int available = option->rect.width()-8;
+            if (value != 0 && available > 0 &&
+                option->fontMetrics.horizontalAdvance(label) > available) {
+                QString scientific = QString::number(value,'e',3);
+                const int pos = scientific.indexOf('e');
+                if (pos > 0) {
+                    QString mantissa = scientific.left(pos);
+                    while (mantissa.endsWith('0'))
+                        mantissa.chop(1);
+                    if (mantissa.endsWith('.'))
+                        mantissa.chop(1);
+                    const int exponent = scientific.mid(pos+1).toInt();
+                    scientific = mantissa + "e" + QString::number(exponent);
+                    if (option->fontMetrics.horizontalAdvance(scientific) <
+                        option->fontMetrics.horizontalAdvance(label))
+                        label = scientific;
+                }
+            }
+            option->text = label;
+        }
+
+        // Keep the mirror readable but subordinate to the editable half.
+        // Use the active palette so the distinction also works in dark themes.
+        const bool mirror = index.row() >= index.column();
+        if (mirror)
+            option->backgroundBrush = option->palette.brush(QPalette::AlternateBase);
+        if (mirror || (numeric && value == 0.0)) {
+            const QColor fg = option->palette.color(QPalette::Text);
+            const QColor bg = option->palette.color(mirror ?
+                QPalette::AlternateBase : QPalette::Base);
+            const QColor muted((fg.red()*6+bg.red()*4)/10,
+                               (fg.green()*6+bg.green()*4)/10,
+                               (fg.blue()*6+bg.blue()*4)/10);
+            option->palette.setColor(QPalette::Text,muted);
+        }
+    }
+};
 
 int main(int argc, char *argv[])
 {
@@ -136,7 +227,25 @@ int main(int argc, char *argv[])
         "Spin-1/2 isotope presets; gamma remains editable.");
 
     auto *matrix = new QTableWidget;
-    matrix->horizontalHeader()->setDefaultSectionSize(80);
+    matrix->setItemDelegate(new CompactCouplingDelegate(matrix));
+    const QFontMetrics matrixFont = matrix->fontMetrics();
+    auto *jHeader = matrix->horizontalHeader();
+    jHeader->setSectionResizeMode(QHeaderView::Interactive);
+    jHeader->setMinimumSectionSize(36);
+    jHeader->setDefaultSectionSize(
+        std::max(52,matrixFont.horizontalAdvance("-0.1234")+8));
+    jHeader->setStretchLastSection(false);
+
+    auto *jRows = matrix->verticalHeader();
+    jRows->setSectionResizeMode(QHeaderView::Fixed);
+    jRows->setDefaultSectionSize(std::max(23,matrixFont.height()+6));
+
+    matrix->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
+    matrix->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    matrix->setToolTip(
+        "J couplings in Hz. Edit the upper triangle; the lower half is mirrored. "
+        "Four significant digits are shown; hover or edit for the original value. "
+        "Drag column header boundaries to adjust the width.");
 
     auto *tabs = new QTabWidget;
     tabs->addTab(spins, "Nuclear parameters");
