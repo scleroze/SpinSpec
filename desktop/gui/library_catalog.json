@@ -1,0 +1,128 @@
+[
+  {
+    "category": "Basic spin systems",
+    "label": "Two coupled spins (¹H–³¹P)",
+    "status": "reference",
+    "path": "examples/two_spins.set"
+  },
+  {
+    "category": "Basic spin systems",
+    "label": "Three coupled spins (¹H₂–³¹P)",
+    "status": "reference",
+    "path": "examples/three_spins.set"
+  },
+  {
+    "category": "Fluorinated organic compounds",
+    "label": "Fluoromethane — CH₃F",
+    "status": "illustrative",
+    "path": "examples/fluoromethane.set"
+  },
+  {
+    "category": "Fluorinated organic compounds",
+    "label": "Difluoromethane — CH₂F₂",
+    "status": "illustrative",
+    "path": "examples/difluoromethane.set"
+  },
+  {
+    "category": "Fluorinated organic compounds",
+    "label": "Trifluoromethane — CHF₃",
+    "status": "illustrative",
+    "path": "examples/trifluoromethane.set"
+  },
+  {
+    "category": "Fluorinated organic compounds",
+    "label": "Fluoroethane — CH₃CH₂F",
+    "status": "illustrative",
+    "path": "examples/fluoroethane.set"
+  },
+  {
+    "category": "Fluorinated organic compounds",
+    "label": "Fluorobenzene — H–F couplings only",
+    "status": "reduced",
+    "path": "examples/fluorobenzene_HF_only.set"
+  },
+  {
+    "category": "Fluorinated organic compounds",
+    "label": "2,2,2-Trifluoroethanol",
+    "status": "reference",
+    "path": "examples/2_2_2_TriFluoro_Ethanol.set"
+  },
+  {
+    "category": "Fluorinated organic compounds",
+    "label": "2,2,3,3-Tetrafluoro-1-propanol",
+    "status": "reference",
+    "path": "examples/2_2_3_3_TetraFluoro_1-Propanol.set"
+  },
+  {
+    "category": "Fluorinated organic compounds",
+    "label": "1,3,5-Trifluorobenzene",
+    "status": "reference",
+    "path": "examples/1_3_5_Trifluoro_benzene.set"
+  },
+  {
+    "category": "Organophosphorus compounds — full spin sets",
+    "label": "Dimethyl phosphite — (CH₃O)₂P(O)H",
+    "status": "illustrative",
+    "path": "examples/dimethyl_phosphite.set"
+  },
+  {
+    "category": "Organophosphorus compounds — full spin sets",
+    "label": "Dichlorvos",
+    "status": "illustrative",
+    "path": "examples/dichlorvos.set"
+  },
+  {
+    "category": "Organophosphorus compounds — simplified fragments",
+    "label": "Methylphosphonic acid — CH₃–P fragment",
+    "status": "reduced",
+    "path": "examples/methylphosphonic_acid_CH3_P_fragment.set"
+  },
+  {
+    "category": "Organophosphorus compounds — simplified fragments",
+    "label": "Trimethyl phosphite — one methoxy branch",
+    "status": "reduced",
+    "path": "examples/trimethyl_phosphite_one_methoxy.set"
+  },
+  {
+    "category": "Organophosphorus compounds — simplified fragments",
+    "label": "Dimethyl methylphosphonate — two methyl groups",
+    "status": "reduced",
+    "path": "examples/dimethyl_methylphosphonate_two_methyl_groups.set"
+  },
+  {
+    "category": "Organophosphorus compounds — simplified fragments",
+    "label": "Trimethyl phosphate — one methoxy branch",
+    "status": "reduced",
+    "path": "examples/Trimethyl_phosphate (one brench).set"
+  },
+  {
+    "category": "Organophosphorus compounds — simplified fragments",
+    "label": "Triethyl phosphate — one ethoxy branch",
+    "status": "reduced",
+    "path": "examples/Triethyle_phosphate (one brench).set"
+  },
+  {
+    "category": "Zero-field NMR",
+    "label": "H-P — two spins",
+    "status": "analytic test",
+    "path": "desktop/testdata/HP_zero.set"
+  },
+  {
+    "category": "Zero-field NMR",
+    "label": "XA3 — four spins",
+    "status": "analytic test",
+    "path": "desktop/testdata/XA3_zero.set"
+  },
+  {
+    "category": "Earth's field NMR",
+    "label": "H-P — 50 microtesla",
+    "status": "analytic test",
+    "path": "desktop/testdata/HP_earth.set"
+  },
+  {
+    "category": "Earth's field NMR",
+    "label": "Triethyl phosphate — 16 spins",
+    "status": "model; assumptions",
+    "path": "desktop/testdata/TEP16_earth.set"
+  }
+]
