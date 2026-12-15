@@ -30,16 +30,17 @@ class MainWindow : public QMainWindow
 {
 public:
     QProcess *calculation = nullptr;
+    bool busy = false;
 
 protected:
     void closeEvent(QCloseEvent *event) override
     {
-        if (calculation &&
-            calculation->state() != QProcess::NotRunning)
+        if (busy || (calculation &&
+            calculation->state() != QProcess::NotRunning))
         {
             QMessageBox::information(
                 this, "Calculation running",
-                "Please finish the calculation first.");
+                "Cancel or finish the current operation first.");
             event->ignore();
             return;
         }
@@ -637,6 +638,9 @@ int main(int argc, char *argv[])
     };
     const auto quantumRow = addProgressRow(0,"Quantum calculation");
     const auto graphRow = addProgressRow(1,"Spectrum rendering");
+    auto *cancelButton = new QPushButton("Cancel");
+    cancelButton->setEnabled(false);
+    progressLayout->addWidget(cancelButton,0,3,2,1);
     progressLayout->setColumnStretch(1,1);
     progressLayout->setColumnStretch(2,2);
 
@@ -1342,7 +1346,7 @@ int main(int argc, char *argv[])
             } else if (line.startsWith("Merging and exporting")) {
                 stage = "Merging and exporting transitions";
             }
-            if (!stage.isEmpty()) {
+            if (!stage.isEmpty() && !process->property("cancelRequested").toBool()) {
                 const QString prefix =
                     process->property("progressIsotopologue").toString();
                 quantumStatus(Phase::Busy,
@@ -1357,8 +1361,11 @@ int main(int argc, char *argv[])
         process, &QProcess::readyReadStandardOutput,
         &window, appendOutput);
 
-    auto restoreUi = [=, &cachedJob]()
+    auto restoreUi = [=, &cachedJob, &window]()
     {
+        window.busy=false;
+        cancelButton->setEnabled(false);
+        cancelButton->setText("Cancel");
         left->setEnabled(true);
         fileMenu->setEnabled(true);
         libraryMenu->setEnabled(true);
@@ -1371,6 +1378,51 @@ int main(int argc, char *argv[])
 
     auto *render = new QProcess(&window);
     render->setProcessChannelMode(QProcess::MergedChannels);
+
+    // The marker is also the cancellation protocol for the isotope
+    // helper. Never kill that wrapper before it has reaped its child.
+    QObject::connect(cancelButton,&QPushButton::clicked,&window,[=,&window]() {
+        if (!window.busy || !window.calculation)
+            return;
+        QProcess *target=window.calculation;
+        const bool quantum=target==process;
+        if (target->property("cancelRequested").toBool())
+            return;
+        const QString marker=QDir(target->workingDirectory()).filePath(
+            quantum ? "calculation-cancelled.txt" : "render-cancelled.txt");
+        QSaveFile file(marker);
+        const QByteArray note="Cancelled by user. Outputs from this operation may be incomplete.\n";
+        if (!file.open(QIODevice::WriteOnly) ||
+            file.write(note)!=note.size() || !file.commit()) {
+            window.statusBar()->showMessage("Cannot write cancellation marker; operation continues.");
+            return;
+        }
+        target->setProperty("cancelRequested",true);
+        cancelButton->setEnabled(false);
+        cancelButton->setText("Cancelling...");
+        if (quantum)
+            quantumStatus(Phase::Busy,"Stopping calculation");
+        else
+            graphStatus(Phase::Busy,"Stopping rendering");
+        runLog->appendPlainText("Cancellation requested: "+marker);
+        if (target->state()!=QProcess::NotRunning &&
+            QFileInfo(target->program()).fileName().compare(
+                "SpinSpecIsotopeMix.exe",Qt::CaseInsensitive)!=0)
+            target->kill();
+    });
+
+    // Poll only during synchronous import/range scanning, when the
+    // event loop would otherwise be blocked. All model controls and
+    // menus are disabled and closeEvent rejects closing while busy.
+    QElapsedTimer eventPoll;
+    auto *pollTimer=&eventPoll;
+    auto checkRenderCancel=[=]() {
+        if (!pollTimer->isValid() || pollTimer->elapsed()>=50) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents,5);
+            pollTimer->start();
+        }
+        return render->property("cancelRequested").toBool();
+    };
 
     auto launchRender = [=](const QString &program, const QStringList &args)
     {
@@ -1398,21 +1450,26 @@ int main(int argc, char *argv[])
 
     auto finishPreview = [=, &window](const QString &message, bool ok)
     {
+        const bool cancelled=render->property("cancelRequested").toBool();
         restoreUi();
         window.calculation = process;
 
         const QString elapsed = QString::number(
             timings->preview.isValid() ? timings->preview.elapsed()/1000.0 : 0.0,
             'f',3);
-        graphStatus(ok ? Phase::Done : Phase::Failed,
+        graphStatus(cancelled ? Phase::Idle : ok ? Phase::Done : Phase::Failed,
+                    cancelled ? QString("Cancelled; transitions retained") :
                     ok ? QString("Ready (%1 s)").arg(elapsed) :
                          QString("Rendering failed"));
-        logTime("Preview total (data ready)",timings->preview);
+        logTime(cancelled ? "Preview cancelled" : "Preview total",timings->preview);
         timings->preview.invalidate();
-        logTime(ok ? "Total to plot ready" : "Total to preview failure",
+        logTime(cancelled ? "Total to cancellation" :
+                ok ? "Total to plot ready" : "Total to preview failure",
                 timings->overall);
         timings->overall.invalidate();
 
+        if (cancelled)
+            runLog->appendPlainText("Rendering cancelled. Completed SSP files retained.");
         if (!ok &&
             render->property("retainSpectrum").toBool() &&
             spectrum->hasSpectrum())
@@ -1467,6 +1524,10 @@ int main(int argc, char *argv[])
             logTime(stage + " wall time",timings->child);
             timings->child.invalidate();
 
+            if (render->property("cancelRequested").toBool()) {
+                finishPreview("Rendering cancelled",false);
+                return;
+            }
             if (code != 0 || status != QProcess::NormalExit)
             {
                 finishPreview("Spectrum processing failed", false);
@@ -1509,12 +1570,12 @@ int main(int argc, char *argv[])
                     ok = spectrum->loadGroupCsv(
                         path, paths, labels, colors,
                         render->property("keepZoom").toBool(), scale,
-                        render->property("preservePanY").toBool());
+                        render->property("preservePanY").toBool(),checkRenderCancel);
                 }
             } else {
                 ok = spectrum->loadCsv(
                     path, render->property("keepZoom").toBool(), scale,
-                    render->property("preservePanY").toBool());
+                    render->property("preservePanY").toBool(),checkRenderCancel);
             }
 
             logTime("Qt CSV import and component assembly",importTimer);
@@ -1548,8 +1609,8 @@ int main(int argc, char *argv[])
             }
 
             finishPreview(
-                ok ? "Spectrum displayed"
-                   : "Cannot read spectrum or component grids", ok);
+                render->property("cancelRequested").toBool() ? "Rendering cancelled" :
+                ok ? "Spectrum displayed" : "Cannot read spectrum or component grids", ok);
         });
 
     QObject::connect(
@@ -1566,6 +1627,29 @@ int main(int argc, char *argv[])
     auto startPreview = [=, &window](
         const QString &jobDir, double requestedFwhm, bool fromPan = false)
     {
+        render->setProperty("cancelRequested",false);
+        window.busy=true;
+        window.calculation=render;
+        // Always use a fresh preview directory, even for the initial
+        // render. Never mark the successfully calculated SSP as cancelled.
+        QTemporaryDir preview(QDir(jobDir).filePath("preview-XXXXXX"));
+        render->setProperty("retainSpectrum",spectrum->hasSpectrum());
+        if (!preview.isValid()) {
+            finishPreview(preview.errorString(),false);
+            return;
+        }
+        const QString previewDir=preview.path();
+        preview.setAutoRemove(false);
+        render->setWorkingDirectory(previewDir);
+        cancelButton->setEnabled(true);
+        cancelButton->setText("Cancel rendering");
+        left->setEnabled(false);
+        fileMenu->setEnabled(false);
+        libraryMenu->setEnabled(false);
+        settingsMenu->setEnabled(false);
+        windowControls->setEnabled(false);
+        componentBar->setEnabled(false);
+        pollTimer->invalidate();
         render->setProperty("preservePanY", fromPan);
         bool initial = requestedFwhm <= 0;
         if (!initial || !timings->overall.isValid())
@@ -1636,7 +1720,7 @@ int main(int argc, char *argv[])
             ssgroupwindow::Bands bands(
                 std::vector<double>(refs.cbegin(),refs.cend()),radii);
             ssgroupwindow::Range fullRange;
-            auto scan = [&bands,&fullRange](const QString &path) -> bool {
+            auto scan = [&bands,&fullRange,checkRenderCancel](const QString &path) -> bool {
                 QFile f(path);
                 if (!f.open(QIODevice::ReadOnly)) return false;
                 QByteArray h = f.read(64);
@@ -1668,6 +1752,7 @@ int main(int argc, char *argv[])
                     e.append(v);
                 }
                 while (pairs) {
+                    if (checkRenderCancel()) return false;
                     quint64 count=std::min(pairs,quint64(4096));
                     QByteArray data=f.read(qint64(16*count));
                     if (quint64(data.size())!=16*count) return false;
@@ -1696,7 +1781,8 @@ int main(int argc, char *argv[])
             if (ok && mixed && QFileInfo::exists(job.filePath("absent.ssp")))
                 ok=scan(job.filePath("absent.ssp"));
             if (!ok) {
-                finishPreview("Cannot determine actual SSP frequency range",false);
+                finishPreview(render->property("cancelRequested").toBool() ?
+                    "Rendering cancelled" : "Cannot determine actual SSP frequency range",false);
                 return;
             }
             QVariantList ranges;
@@ -1967,20 +2053,8 @@ int main(int argc, char *argv[])
             }
         }
 
-        QString previewDir = jobDir;
-
         if (!initial)
-        {
-            QTemporaryDir preview(QDir(jobDir).filePath("preview-XXXXXX"));
-            if (!preview.isValid())
-            {
-                finishPreview(preview.errorString(), false);
-                return;
-            }
-            previewDir = preview.path();
-            preview.setAutoRemove(false);
             runLog->appendPlainText("\nUpdating spectrum; no diagonalization required");
-        }
 
         left->setEnabled(false);
         fileMenu->setEnabled(false);
@@ -2054,6 +2128,20 @@ int main(int argc, char *argv[])
             logTime("Engine process wall time (including startup)",timings->engine);
             timings->engine.invalidate();
 
+            if (process->property("cancelRequested").toBool()) {
+                cachedJob.clear();
+                cachedPhysicsKey.clear();
+                restoreUi();
+                quantumStatus(Phase::Idle,"Calculation cancelled");
+                graphStatus(Phase::Idle,"Not rendered");
+                logTime("Total to cancellation",timings->overall);
+                timings->overall.invalidate();
+                spectrum->setText("Calculation cancelled");
+                runLog->appendPlainText("Incomplete results retained in "+process->workingDirectory());
+                window.statusBar()->showMessage("Calculation cancelled");
+                return;
+            }
+
             QString path = QDir(process->workingDirectory())
                 .filePath("spectrum.ssp");
 
@@ -2107,7 +2195,7 @@ int main(int argc, char *argv[])
         calculate, &QPushButton::clicked, &window,
         [=, &window, &cachedJob, &cachedPhysicsKey, &enginePending]()
         {
-            if (process->state() != QProcess::NotRunning ||
+            if (window.busy || process->state() != QProcess::NotRunning ||
                 render->state() != QProcess::NotRunning)
                 return;
             autoPreviewTimer->stop();
@@ -2300,7 +2388,7 @@ int main(int argc, char *argv[])
                     estimateText +
                     "\n\nApproximate engine time calibrated to previous four-thread "
                     "development-PC runs; actual time may differ substantially. "
-                    "Spectrum rendering is additional. No cancellation control yet.\n\n"
+                    "Spectrum rendering is additional. Use Cancel to stop the operation.\n\n"
                     "Start calculation?",
                     QMessageBox::Yes | QMessageBox::No,QMessageBox::No);
                 if (answer != QMessageBox::Yes) {
@@ -2370,15 +2458,20 @@ int main(int argc, char *argv[])
             if (snapshot.model.nspins >= 13 || estimate.seconds >= 10.0)
                 timings->overall.restart();
             logTime("Job preparation before engine start",timings->overall);
+            process->setProperty("cancelRequested",false);
+            window.busy=true;
+            window.calculation=process;
+            cancelButton->setText("Cancel calculation");
+            cancelButton->setEnabled(true);
             timings->engine.start();
             process->start();
         });
 
     width->setKeyboardTracking(false);
 
-    auto canPreview = [=, &cachedJob, &cachedPhysicsKey]()
+    auto canPreview = [=, &cachedJob, &cachedPhysicsKey,&window]()
     {
-        return !cachedJob.isEmpty()
+        return !window.busy && !cachedJob.isEmpty()
             && physicsKey() == cachedPhysicsKey
             && left->isEnabled()
             && windowControls->isEnabled()
