@@ -277,8 +277,9 @@ public:
     {
         windowPanEnabled = enabled;
         setToolTip(enabled ?
-            "Right-drag: pan frequency and intensity. Release to render newly exposed frequencies." :
-            "Right-drag: pan both axes (horizontal movement after zooming in).");
+            "Wheel: horizontal zoom. Shift+wheel: vertical zoom. "
+            "Right-drag: pan both axes. Newly exposed frequencies are rendered from cached transitions." :
+            "Wheel: horizontal zoom. Shift+wheel: vertical zoom. Right-drag: pan both axes.");
     }
 
     void resetZoom()
@@ -524,50 +525,73 @@ protected:
             return;
         }
 
-        double steps = event->angleDelta().y()/120.0;
+        const bool vertical = event->modifiers().testFlag(Qt::ShiftModifier);
+        const QPoint angle = event->angleDelta();
+        const QPoint pixel = event->pixelDelta();
 
+        // Some Windows mouse drivers translate Shift+wheel into a
+        // horizontal wheel event. Accept that representation as well.
+        double steps = angle.y()/120.0;
+        if (steps == 0 && vertical)
+            steps = angle.x()/120.0;
         if (steps == 0)
-            steps = event->pixelDelta().y()/60.0;
+            steps = pixel.y()/60.0;
+        if (steps == 0 && vertical)
+            steps = pixel.x()/60.0;
+        if (steps == 0) {
+            event->ignore();
+            return;
+        }
 
         steps = std::clamp(steps,-20.0,20.0);
+        const double factor = std::pow(1.25,-steps);
 
-        double factor = std::pow(1.25,-steps);
-
-        if (event->modifiers() & Qt::ShiftModifier)
+        if (vertical)
         {
-            double y = axisIntensityAt(
-                event->position().y());
-
-            double t = (y-ymin)/(ymax-ymin);
-            double span = (ymax-ymin)*factor;
-
-            setYRange(y-t*span,
-                      y+(1-t)*span);
+            // When zero is visible, keep the baseline fixed in screen
+            // coordinates. Both signs of the wheel change the axis span
+            // symmetrically, including for signed interference curves.
+            const double anchor = ymin<=0.0 && ymax>=0.0 ? 0.0 :
+                axisIntensityAt(event->position().y());
+            const double t = (anchor-ymin)/(ymax-ymin);
+            const double range = fullTop-fullBottom;
+            const double span = std::clamp((ymax-ymin)*factor,
+                                            range*1e-8,range*100.0);
+            setYRange(anchor-t*span,anchor+(1.0-t)*span);
         }
         else
         {
-            double x = frequencyAt(
-                event->position().x());
+            const double x = frequencyAt(event->position().x());
+            const double t = (x-xmin)/(xmax-xmin);
+            const double a = points.first().x();
+            const double b = points.last().x();
+            const double span = b-a;
+            const double minSpan = std::min(span,2*(points[1].x()-a));
+            const double requested = (xmax-xmin)*factor;
 
-            double t = (x-xmin)/(xmax-xmin);
-
-            double span = points.last().x()
-                        - points.first().x();
-
-            double minSpan = std::min(
-                span,
-                2*(points[1].x()-points[0].x()));
-
-            double w = std::clamp(
-                (xmax-xmin)*factor,
-                minSpan, span);
-
-            if (overview && windowPanHandler && steps > 0) {
-                const double lo = std::clamp(x-t*(xmax-xmin)*factor, points.first().x(), points.last().x());
-                const double hi = std::min(points.last().x(),x+(1-t)*(xmax-xmin)*factor);
-                if (hi > lo) windowPanHandler(lo,hi);
-            } else
-                setXRange(x-t*w, x+(1-t)*w);
+            // Refine the binned overview on zoom in. For zoom out
+            // beyond the cached samples, request a larger window from
+            // the existing SSP instead of clamping to the old plot.
+            if (overview && windowPanHandler && steps>0) {
+                const double lo=std::max(a,x-t*requested);
+                const double hi=std::min(b,x+(1.0-t)*requested);
+                if (hi>lo)
+                    windowPanHandler(lo,hi);
+            } else if (windowPanEnabled && windowPanHandler &&
+                       steps<0 && requested>0.0) {
+                const double w=std::max(minSpan,requested);
+                const double lo=std::max(0.0,x-t*w);
+                const double hi=lo+w;
+                if (std::isfinite(lo) && std::isfinite(hi) && hi>lo) {
+                    if (lo<a || hi>b)
+                        windowPanHandler(lo,hi);
+                    else
+                        setXRange(lo,hi);
+                }
+            } else {
+                const double w=std::clamp(requested,minSpan,span);
+                setXRange(x-t*w,x+(1.0-t)*w);
+            }
         }
 
         cursorPos = event->position();
