@@ -13,9 +13,19 @@ extern "C" {
 // the full model's dimension as a common reference, preserving the old
 // GUI scale in the fully enriched limit.
 
+// A cancellation marker belongs to the helper's working directory,
+// not the input SSP directory. The GUI waits for this helper to reap
+// its active child rather than killing the wrapper and orphaning it.
+static QString cancellationMarker;
+
+static bool cancelled()
+{
+    return !cancellationMarker.isEmpty() && QFileInfo::exists(cancellationMarker);
+}
+
 static int fail(const QString &message)
 {
-    const QByteArray msg = message.toUtf8();
+    const QByteArray msg = (cancelled() ? QString("Cancelled.") : message).toUtf8();
     std::fprintf(stderr, "Isotope mixture: %s\n", msg.constData());
     return 1;
 }
@@ -34,7 +44,7 @@ static QString num(double value)
 
 static bool writeNew(const QString &path, const QByteArray &data)
 {
-    if (QFileInfo::exists(path))
+    if (cancelled() || QFileInfo::exists(path))
         return false;
     QSaveFile file(path);
     return file.open(QIODevice::WriteOnly) &&
@@ -44,6 +54,8 @@ static bool writeNew(const QString &path, const QByteArray &data)
 static bool run(const QString &program, const QStringList &args,
                 const QString &cwd)
 {
+    if (cancelled())
+        return false;
     QProcess child;
     child.setWorkingDirectory(cwd);
     child.setProcessChannelMode(QProcess::ForwardedChannels);
@@ -53,12 +65,19 @@ static bool run(const QString &program, const QStringList &args,
         fail(child.errorString());
         return false;
     }
-    if (child.state() != QProcess::NotRunning && !child.waitForFinished(-1))
-    {
-        fail(child.errorString());
-        return false;
+    while (child.state() != QProcess::NotRunning) {
+        if (cancelled()) {
+            child.kill();
+            // Do not return until the actual worker has stopped.
+            if (child.state() != QProcess::NotRunning)
+                child.waitForFinished(-1);
+            logLine("Cancellation acknowledged; child stopped.");
+            return false;
+        }
+        // A timeout is expected during long calculations.
+        child.waitForFinished(100);
     }
-    return child.exitStatus() == QProcess::NormalExit &&
+    return !cancelled() && child.exitStatus() == QProcess::NormalExit &&
            child.exitCode() == 0;
 }
 
@@ -198,6 +217,8 @@ static int calculate(const QString &engine)
     metadata["assumptions"] = "One variable site; spin-zero complement; no isotope shifts of remaining nuclei; deuterium neglected";
     if (!writeNew(manifest, QJsonDocument(metadata).toJson(QJsonDocument::Indented)))
         return fail("Cannot save isotope-mixture.json.");
+    if (cancelled())
+        return fail("Cancelled.");
     logLine("ISOTOPE MIXTURE CALCULATION COMPLETED");
     return 0;
 }
@@ -218,7 +239,7 @@ static bool parsePoint(const QByteArray &row, double &x, double &y)
 static bool combine(const QString &presentPath, const QString &absentPath,
                     const QString &outPath, double p)
 {
-    if (QFileInfo::exists(outPath))
+    if (cancelled() || QFileInfo::exists(outPath))
         return false;
     QFile a(presentPath), b(absentPath);
     const bool hasB = !absentPath.isEmpty();
@@ -238,6 +259,8 @@ static bool combine(const QString &presentPath, const QString &absentPath,
     qsizetype count = 0;
     while (!a.atEnd())
     {
+        if ((count % 4096)==0 && cancelled())
+            return false; // QSaveFile discards the uncommitted output.
         double x, y, xb = 0, z = 0;
         if (!parsePoint(a.readLine(), x, y) || x <= previous ||
             (hasB && (b.atEnd() || !parsePoint(b.readLine(), xb, z) || xb != x)))
@@ -255,7 +278,7 @@ static bool combine(const QString &presentPath, const QString &absentPath,
         (hasB && (!b.atEnd() || b.error() != QFileDevice::NoError)))
         return false;
     stream.flush();
-    if (stream.status() != QTextStream::Ok || !out.commit())
+    if (cancelled() || stream.status() != QTextStream::Ok || !out.commit())
         return false;
     logLine(QString("Weighted spectrum: %1 points; identical grids verified").arg(count));
     return true;
@@ -307,6 +330,8 @@ static int window(const QStringList &args)
         return fail("Cannot combine component spectra.");
     logLine(QString("Coefficients on raw SSP spectra: %1 and %2")
             .arg(num(p)).arg(num(2*(1-p))));
+    if (cancelled())
+        return fail("Cancelled.");
     logLine("ISOTOPE MIXTURE PREVIEW COMPLETED");
     return 0;
 }
@@ -316,10 +341,14 @@ int main(int argc, char **argv)
     QCoreApplication app(argc, argv);
     std::setlocale(LC_NUMERIC, "C");
     const QStringList args = app.arguments();
-    if (args.size() == 3 && args[1] == "calculate")
-        return calculate(args[2]);
+    if (args.size() == 3 && args[1] == "calculate") {
+        cancellationMarker=QDir::current().filePath("calculation-cancelled.txt");
+        return cancelled() ? fail("Cancelled.") : calculate(args[2]);
+    }
     if (args.size() >= 9 && args[1] == "window" &&
-        (args.size() == 9 || (args.size() == 10 && args[9] == "--overview")))
-        return window(args);
+        (args.size() == 9 || (args.size() == 10 && args[9] == "--overview"))) {
+        cancellationMarker=QDir::current().filePath("render-cancelled.txt");
+        return cancelled() ? fail("Cancelled.") : window(args);
+    }
     return fail("Usage: SpinSpecIsotopeMix calculate engine | window reader jobDir lo hi step fwhm output.csv [--overview]");
 }
