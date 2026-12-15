@@ -132,7 +132,8 @@ class SpectrumView : public QLabel
     static bool readCurve(const QString &path, double scale,
                           QVector<QPointF> &data,
                           double &peak,
-                          const QVector<QPointF> *reference = nullptr)
+                          const QVector<QPointF> *reference = nullptr,
+                          const std::function<bool()> &shouldCancel = {})
     {
         QFile file(path);
         if (!file.open(QIODevice::ReadOnly | QIODevice::Text) ||
@@ -140,6 +141,8 @@ class SpectrumView : public QLabel
             return false;
         peak = 0;
         while (!file.atEnd()) {
+            if (shouldCancel && (data.size()%4096)==0 && shouldCancel())
+                return false;
             const auto parts = file.readLine().trimmed().split(',');
             if (parts.size() != 2)
                 return false;
@@ -350,9 +353,11 @@ public:
     bool loadCsv(const QString &path,
                  bool preserveZoom = false,
                  double intensityScale = 1.0,
-                 bool preserveY = false)
+                 bool preserveY = false,
+                 const std::function<bool()> &shouldCancel = {})
     {
-        return loadGroupCsv(path, {}, {}, {}, preserveZoom, intensityScale, preserveY);
+        return loadGroupCsv(path, {}, {}, {}, preserveZoom, intensityScale,
+                            preserveY,shouldCancel);
     }
 
     // Read atomically: if any component/grid fails, retain the old plot.
@@ -364,7 +369,8 @@ public:
                       const QList<QColor> &colors,
                       bool preserveZoom = false,
                       double intensityScale = 1.0,
-                      bool preserveY = false)
+                      bool preserveY = false,
+                      const std::function<bool()> &shouldCancel = {})
     {
         if (!std::isfinite(intensityScale) || intensityScale <= 0 ||
             groupPaths.size() != labels.size() ||
@@ -380,7 +386,7 @@ public:
 
         QVector<QPointF> data;
         double peak = 0;
-        if (!readCurve(path, intensityScale, data, peak))
+        if (!readCurve(path,intensityScale,data,peak,nullptr,shouldCancel))
             return false;
 
         QVector<Component> next;
@@ -389,7 +395,7 @@ public:
             c.label = labels[g];
             c.color = colors[g];
             if (!readCurve(groupPaths[g], intensityScale, c.data,
-                           c.high, &data))
+                           c.high, &data,shouldCancel))
                 return false;
             next.append(std::move(c));
         }
@@ -400,6 +406,8 @@ public:
             cross.color = QColor(145,45,165);
             cross.data.reserve(data.size());
             for (qsizetype i = 0; i < data.size(); ++i) {
+                if (shouldCancel && (i%4096)==0 && shouldCancel())
+                    return false;
                 long double value = data[i].y();
                 for (const auto &c : next)
                     value -= c.data[i].y();
@@ -412,6 +420,11 @@ public:
             }
             next.append(std::move(cross));
         }
+
+        // Do not replace any curve until every channel is read and
+        // cancellation has been checked.
+        if (shouldCancel && shouldCancel())
+            return false;
 
         bool sameChannels = !next.isEmpty() &&
                             next.size() == components.size();
