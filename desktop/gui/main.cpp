@@ -1473,25 +1473,6 @@ int main(int argc, char *argv[])
                 return;
             }
 
-            if (render->property("stage").toInt() == 0)
-            {
-                render->setProperty("stage", 1);
-                graphStatus(Phase::Busy,"Lorentzian broadening (FFT)");
-
-                QString tool = QDir(
-                    QCoreApplication::applicationDirPath())
-                    .absoluteFilePath("../grid_broaden.exe");
-
-                launchRender(tool, {
-                    "grid.csv",
-                    render->property("fwhm").toString(),
-                    "spectrum.csv",
-                    "--right-margin"
-                });
-
-                return;
-            }
-
             const bool grouped = render->property("stage").toInt() == 3;
             if (grouped) {
                 int next = render->property("groupIndex").toInt() + 1;
@@ -1555,8 +1536,9 @@ int main(int argc, char *argv[])
                     render->property("requestWindowKey"));
                 render->setProperty("displayedJob",render->property("requestJob"));
                 render->setProperty("displayedPlotKey",render->property("requestPlotKey"));
+                render->setProperty("displayedOverview",overview);
                 spectrum->setOverview(overview);
-                spectrum->setWindowPanEnabled(render->property("localWindow").toBool());
+                spectrum->setWindowPanEnabled(true);
                 rebuildComponents(labels, colors);
                 saveImage->setEnabled(true);
                 if (grouped)
@@ -1610,7 +1592,6 @@ int main(int argc, char *argv[])
 
         double fwhm = initial ? s.fwhm_hz : requestedFwhm;
         double step = std::min(0.01, fwhm/10.0);
-        double span = 0;
         QVector<double> refs;
         std::vector<double> radii;
 
@@ -1627,7 +1608,6 @@ int main(int argc, char *argv[])
             }
 
             refs.append(ref);
-            span += ref;
             double sumJ = 0.0;
             for (unsigned j = 0; j < s.model.nspins; ++j) {
                 if (i == j)
@@ -1635,8 +1615,6 @@ int main(int argc, char *argv[])
                 const double absJ = std::abs(
                     s.model.J_hz[std::min(i,j)][std::max(i,j)]);
                 sumJ += absJ;
-                if (i < j)
-                    span += absJ;
             }
             radii.push_back(0.5*sumJ);
         }
@@ -1657,7 +1635,8 @@ int main(int argc, char *argv[])
         if (render->property("rangeJob").toString() != jobDir) {
             ssgroupwindow::Bands bands(
                 std::vector<double>(refs.cbegin(),refs.cend()),radii);
-            auto scan = [&bands](const QString &path, double &maximum) -> bool {
+            ssgroupwindow::Range fullRange;
+            auto scan = [&bands,&fullRange](const QString &path) -> bool {
                 QFile f(path);
                 if (!f.open(QIODevice::ReadOnly)) return false;
                 QByteArray h = f.read(64);
@@ -1701,7 +1680,7 @@ int main(int argc, char *argv[])
                         if (a!=b && strength>0) {
                             double freq=e[b]-e[a];
                             if (!std::isfinite(freq)) return false;
-                            maximum=std::max(maximum,freq);
+                            fullRange.include(freq);
                             bands.add(freq,strength);
                         }
                     }
@@ -1711,12 +1690,11 @@ int main(int argc, char *argv[])
             };
             QDir job(jobDir);
             QString total=job.filePath("spectrum.ssp");
-            double maximum=0;
-            bool ok=scan(total,maximum);
+            bool ok=scan(total);
             for (int g=0; ok && g<groupCount; ++g)
-                ok=scan(total+QString(".g%1.ssp").arg(g),maximum);
+                ok=scan(total+QString(".g%1.ssp").arg(g));
             if (ok && mixed && QFileInfo::exists(job.filePath("absent.ssp")))
-                ok=scan(job.filePath("absent.ssp"),maximum);
+                ok=scan(job.filePath("absent.ssp"));
             if (!ok) {
                 finishPreview("Cannot determine actual SSP frequency range",false);
                 return;
@@ -1728,24 +1706,45 @@ int main(int argc, char *argv[])
             }
             render->setProperty("groupRanges",ranges);
             render->setProperty("rangeJob",jobDir);
-            render->setProperty("rangeMaximum",maximum);
-            runLog->appendPlainText(QString("Maximum nonzero AC frequency: %1 Hz")
-                .arg(maximum,0,'g',12));
+            if (!fullRange.valid()) {
+                // An all-DC or zero-strength model has no AC line centers.
+                // Show a finite empty positive-frequency window.
+                fullRange={0.0,0.0};
+                runLog->appendPlainText("No nonzero AC transitions");
+            } else {
+                runLog->appendPlainText(QString("Nonzero AC frequencies: %1 .. %2 Hz")
+                    .arg(fullRange.lo,0,'g',12).arg(fullRange.hi,0,'g',12));
+            }
+            render->setProperty("rangeMinimum",fullRange.lo);
+            render->setProperty("rangeMaximum",fullRange.hi);
         }
-        span=render->property("rangeMaximum").toDouble();
-        bool fullFits = std::isfinite(span) &&
-                        step > 0 && (span + 10.0*fwhm)/step <= 1999990;
-        // Mixtures and group spectra require identical absolute grids.
-        // For Full spectrum use the common nonzero AC range, with
-        // the same guard and size limit as the local reader.
-        double fullHi = std::max(step, span+step+10.0*fwhm);
-        if ((mixed || grouped) && fullFits)
-        {
-            double intervals = std::ceil(fullHi/step);
-            double actualStep = fullHi/intervals;
-            double nodes = intervals + 2*std::ceil(100.0/actualStep) + 3;
-            fullFits = std::isfinite(nodes) && nodes <= 1999980;
+
+        // Full spectrum contains every nonzero AC transition in every
+        // requested channel. Padding is display-only and independent of
+        // the old SET window fields. Unlike a group fit, do not discard
+        // weak remote lines from the bounds of the complete spectrum.
+        const auto fullRange=ssgroupwindow::padded(
+            {render->property("rangeMinimum").toDouble(),
+             render->property("rangeMaximum").toDouble()},fwhm);
+        if (!fullRange.valid() || fullRange.hi<=fullRange.lo) {
+            finishPreview("Invalid full spectrum range",false);
+            return;
         }
+
+        auto windowFits = [step](double lo,double hi) {
+            if (!std::isfinite(lo) || !std::isfinite(hi) ||
+                hi<=lo || lo<0 || step<=0)
+                return false;
+            const double intervals=std::ceil((hi-lo)/step);
+            if (!std::isfinite(intervals) || intervals<1)
+                return false;
+            const double actualStep=(hi-lo)/intervals;
+            if (actualStep<=0 || lo+actualStep==lo || hi-actualStep==hi)
+                return false;
+            const double nodes=intervals+2*std::ceil(100.0/actualStep)+3;
+            return std::isfinite(nodes) && nodes<=1999980;
+        };
+        const bool fullFits=windowFits(fullRange.lo,fullRange.hi);
 
         if (initial)
         {
@@ -1802,19 +1801,11 @@ int main(int argc, char *argv[])
                 item->setText(fullFits ? "Full spectrum" : "Full spectrum (overview)");
             }
         }
-         int mode = windowMode->currentData().toInt();
+        int mode = windowMode->currentData().toInt();
         bool local = mode != -1;
-        render->setProperty("localWindow", local);
-        double lo = 0, hi = 0;
-        QString windowKey = "full";
+        double lo = fullRange.lo, hi = fullRange.hi;
         auto num = [](double value)
         { return QString::number(value, 'g', 17); };
-
-        bool overview = !local && !fullFits;
-        if (overview) {
-            lo = 0;
-            hi = fullHi;
-        }
 
         if (local)
         {
@@ -1827,28 +1818,24 @@ int main(int argc, char *argv[])
             double half = windowHalf->value();
             lo = std::max(0.0, center-half);
             hi = center+half;
-            const double guard = 100.0;
-            double intervals = std::ceil((hi-lo)/step);
-            double actualStep = (hi-lo)/intervals;
-            double nodes = intervals + 2*std::ceil(guard/actualStep) + 3;
-
-            if (!std::isfinite(nodes) || !std::isfinite(hi) ||
-                intervals < 1 || actualStep <= 0 ||
-                lo+actualStep == lo || hi-actualStep == hi ||
-                nodes > 2000000)
-            {
-                if (!std::isfinite(hi) || hi <= lo) {
-                    finishPreview("Invalid frequency range",false);
-                    return;
-                }
-                overview = true;
-            }
-            windowKey = "local:" + num(lo) + ":" + num(hi);
         }
 
+        if (!std::isfinite(lo) || !std::isfinite(hi) || hi<=lo) {
+            finishPreview("Invalid frequency range",false);
+            return;
+        }
+        const bool overview=!windowFits(lo,hi);
         if (overview)
-            step = (hi-lo)/8192.0;
+            step=(hi-lo)/8192.0;
+        const QString windowKey=(local ? QString("local:") : QString("full:"))+
+            num(lo)+":"+num(hi)+(overview ? ":overview" : ":detail");
         render->setProperty("overview",overview);
+        // The overview's integrated strengths and the detailed curve's
+        // normalized heights are different quantities; reset Y when
+        // switching between them.
+        const bool sameRepresentation=
+            render->property("displayedOverview").toBool()==overview;
+        render->setProperty("preservePanY",fromPan && sameRepresentation);
         QColor color(35,35,35);
 
         if (mode == -2)
@@ -1884,15 +1871,11 @@ int main(int argc, char *argv[])
             render->property("displayedWindowKey").toString() == windowKey);
 
         QDir bin(QCoreApplication::applicationDirPath());
-        QString reader = bin.absoluteFilePath("../ssp_read.exe");
-        QString broadener = bin.absoluteFilePath("../grid_broaden.exe");
         QString localReader = bin.absoluteFilePath("../ssp_read_window.exe");
 
         QString mixer = bin.absoluteFilePath("SpinSpecIsotopeMix.exe");
-        if (((overview || local || mixed || grouped) && !QFileInfo(localReader).isFile()) ||
-            (mixed && !QFileInfo(mixer).isFile()) ||
-            (!overview && !local && !mixed && !grouped && (!QFileInfo(reader).isFile() ||
-                        !QFileInfo(broadener).isFile())))
+        if (!QFileInfo(localReader).isFile() ||
+            (mixed && !QFileInfo(mixer).isFile()))
         {
             finishPreview("Spectrum processing tools not found", false);
             return;
@@ -1985,10 +1968,6 @@ int main(int argc, char *argv[])
         }
 
         QString previewDir = jobDir;
-        QString oldGrid = QDir(jobDir).filePath("grid.csv");
-        double oldStep = std::min(0.01, s.fwhm_hz/10);
-        bool reuseGrid = !overview && !local && !initial &&
-                         QFileInfo(oldGrid).isFile() && oldStep <= step;
 
         if (!initial)
         {
@@ -2015,17 +1994,12 @@ int main(int argc, char *argv[])
         window.calculation = render;
 
         render->setWorkingDirectory(previewDir);
-        render->setProperty("stage",
-            grouped ? 3 : ((overview || local || mixed) ? 2 : (reuseGrid ? 1 : 0)));
+        render->setProperty("stage",grouped ? 3 : 2);
         render->setProperty("fwhm", num(fwhm));
         logTime("Preview preparation (model, range, files)",timings->preview);
 
         if (grouped)
         {
-            if (!local) {
-                lo = 0.0;
-                hi = fullHi;
-            }
             const QDir preview(previewDir);
             QStringList outputs{preview.absoluteFilePath("spectrum.csv")};
             for (int g = 0; g < groupCount; ++g)
@@ -2047,11 +2021,6 @@ int main(int argc, char *argv[])
         }
         else if (mixed)
         {
-            if (!local)
-            {
-                lo = 0.0;
-                hi = fullHi;
-            }
             graphStatus(Phase::Busy,"Rendering isotope mixture");
             runLog->appendPlainText(
                 "Natural abundance: rendering both cached components");
@@ -2060,30 +2029,16 @@ int main(int argc, char *argv[])
             if (overview) args.append("--overview");
             launchRender(mixer,args);
         }
-        else if (local || overview)
+        else
         {
-            graphStatus(Phase::Busy,overview ? "Rendering overview" : "Rendering local frequency window");
-            runLog->appendPlainText(QString("Local window: %1 .. %2 Hz")
+            graphStatus(Phase::Busy,overview ? "Rendering overview" :
+                         "Rendering frequency window");
+            runLog->appendPlainText(QString("Frequency window: %1 .. %2 Hz")
                                     .arg(num(lo)).arg(num(hi)));
             QStringList args{QDir(jobDir).filePath("spectrum.ssp"),
                 "--window",num(lo),num(hi),num(step),num(fwhm),"spectrum.csv"};
             if (overview) args.append("--overview");
             launchRender(localReader,args);
-        }
-        else if (reuseGrid)
-        {
-            graphStatus(Phase::Busy,"Broadening cached grid (FFT)");
-            runLog->appendPlainText("Reusing existing frequency grid");
-            launchRender(broadener, {oldGrid, num(fwhm), "spectrum.csv",
-                                      "--right-margin"});
-        }
-        else
-        {
-            graphStatus(Phase::Busy,"Building frequency grid");
-            launchRender(reader, {
-                QDir(jobDir).filePath("spectrum.ssp"),
-                "--grid", num(step), "grid.csv", num(span)
-            });
         }
     };
 
@@ -2434,8 +2389,7 @@ int main(int argc, char *argv[])
 
     spectrum->setWindowPanHandler([=, &cachedJob](double lo, double hi)
     {
-        if (!canPreview() || (windowMode->currentData().toInt() == -1 &&
-                              !render->property("overview").toBool()))
+        if (!canPreview())
             return;
         const int custom = windowMode->findData(-2);
         const double half = (hi-lo)/2.0;
@@ -2474,11 +2428,11 @@ int main(int argc, char *argv[])
         windowMode, &QComboBox::activated,
         &window, [=](int)
         {
-            if (windowMode->currentData().toInt()>=0) {
+            const int mode=windowMode->currentData().toInt();
+            if (mode>=0)
                 fitGroupWindow();
-                if (spectrum->hasSpectrum())
-                    spectrum->resetZoom();
-            }
+            if (mode!=-2 && spectrum->hasSpectrum())
+                spectrum->resetZoom();
             requestPreview();
         });
 
