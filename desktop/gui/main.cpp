@@ -18,6 +18,7 @@
 #include <QHelpEvent>
 #include <QToolTip>
 #include "resource_estimate.h"
+#include "group_window.h"
 #ifdef Q_OS_WIN
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -528,10 +529,10 @@ int main(int argc, char *argv[])
             QString::number(width->value(),'g',17),
             QString::number(mode)
         };
-        if (mode != -1)
+        if (mode != -1) {
             values.append(QString::number(windowHalf->value(),'g',17));
-        if (mode == -2)
             values.append(QString::number(windowCenter->value(),'g',17));
+        }
         return values.join('|');
     };
 
@@ -542,9 +543,22 @@ int main(int argc, char *argv[])
         windowCenter->setReadOnly(mode != -2);
         windowHalf->setEnabled(mode != -1);
 
-        if (mode >= 0)
-            windowCenter->setValue(
-                windowMode->currentData(Qt::UserRole+1).toDouble());
+    };
+
+    // Refit on every explicit group selection, including reselecting
+    // the current group. Do not carry over the last manual half-width.
+    auto fitGroupWindow = [=]() {
+        if (windowMode->currentData().toInt()<0)
+            return;
+        const auto raw=windowMode->currentData(Qt::UserRole+2).toPointF();
+        auto r=ssgroupwindow::padded({raw.x(),raw.y()},width->value());
+        if (!r.valid() || r.hi<=r.lo)
+            return;
+        const double half=(r.hi-r.lo)/2.0;
+        const double center=r.lo+half;
+        QSignalBlocker a(windowCenter), b(windowHalf);
+        windowCenter->setValue(center);
+        windowHalf->setValue(std::clamp(half,windowHalf->minimum(),windowHalf->maximum()));
     };
 
     QObject::connect(windowMode, &QComboBox::currentIndexChanged,
@@ -1597,8 +1611,8 @@ int main(int argc, char *argv[])
         double fwhm = initial ? s.fwhm_hz : requestedFwhm;
         double step = std::min(0.01, fwhm/10.0);
         double span = 0;
-        double maxCouplingHalfSpan = 0.0;
         QVector<double> refs;
+        std::vector<double> radii;
 
         for (unsigned i = 0; i < s.model.nspins; ++i)
         {
@@ -1624,7 +1638,7 @@ int main(int argc, char *argv[])
                 if (i < j)
                     span += absJ;
             }
-            maxCouplingHalfSpan = std::max(maxCouplingHalfSpan,0.5*sumJ);
+            radii.push_back(0.5*sumJ);
         }
 
         bool mixed = QFileInfo::exists(
@@ -1641,7 +1655,9 @@ int main(int argc, char *argv[])
         // Scan actual AC pairs once per job. Include every nonzero
         // transition, even a weak satellite or a cancelled total line.
         if (render->property("rangeJob").toString() != jobDir) {
-            auto scan = [](const QString &path, double &maximum) -> bool {
+            ssgroupwindow::Bands bands(
+                std::vector<double>(refs.cbegin(),refs.cend()),radii);
+            auto scan = [&bands](const QString &path, double &maximum) -> bool {
                 QFile f(path);
                 if (!f.open(QIODevice::ReadOnly)) return false;
                 QByteArray h = f.read(64);
@@ -1686,6 +1702,7 @@ int main(int argc, char *argv[])
                             double freq=e[b]-e[a];
                             if (!std::isfinite(freq)) return false;
                             maximum=std::max(maximum,freq);
+                            bands.add(freq,strength);
                         }
                     }
                     pairs-=count;
@@ -1704,6 +1721,12 @@ int main(int argc, char *argv[])
                 finishPreview("Cannot determine actual SSP frequency range",false);
                 return;
             }
+            QVariantList ranges;
+            for (unsigned i=0;i<s.model.nspins;++i) {
+                const auto r=bands.range(i);
+                ranges.append(QVariant::fromValue(QPointF(r.lo,r.hi)));
+            }
+            render->setProperty("groupRanges",ranges);
             render->setProperty("rangeJob",jobDir);
             render->setProperty("rangeMaximum",maximum);
             runLog->appendPlainText(QString("Maximum nonzero AC frequency: %1 Hz")
@@ -1729,6 +1752,7 @@ int main(int argc, char *argv[])
             QSignalBlocker blocker(windowMode);
             windowMode->clear();
             windowMode->addItem("Full spectrum", -1);
+            const QVariantList ranges=render->property("groupRanges").toList();
 
             for (unsigned i = 0; i < s.model.nspins; ++i)
             {
@@ -1759,6 +1783,8 @@ int main(int argc, char *argv[])
                 windowMode->setItemData(windowMode->count()-1,
                     refs[int(i)], Qt::UserRole+1);
                 windowMode->setItemData(windowMode->count()-1,
+                    ranges.value(int(i)), Qt::UserRole+2);
+                windowMode->setItemData(windowMode->count()-1,
                     QString("Spins: %1. Reference spin: %2. Frequency window.")
                         .arg(members.join(", ")).arg(i), Qt::ToolTipRole);
             }
@@ -1776,13 +1802,7 @@ int main(int argc, char *argv[])
                 item->setText(fullFits ? "Full spectrum" : "Full spectrum (overview)");
             }
         }
-        if (initial) {
-            QSignalBlocker halfBlock(windowHalf);
-            windowHalf->setValue(std::min(windowHalf->maximum(),
-                10.0*std::ceil(std::max(20.0,maxCouplingHalfSpan+5.0*fwhm)/10.0)));
-        }
-
-        int mode = windowMode->currentData().toInt();
+         int mode = windowMode->currentData().toInt();
         bool local = mode != -1;
         render->setProperty("localWindow", local);
         double lo = 0, hi = 0;
@@ -1803,7 +1823,7 @@ int main(int argc, char *argv[])
                 finishPreview("Invalid window selection", false);
                 return;
             }
-            double center = mode == -2 ? windowCenter->value() : refs[mode];
+            double center = windowCenter->value();
             double half = windowHalf->value();
             lo = std::max(0.0, center-half);
             hi = center+half;
@@ -2454,6 +2474,11 @@ int main(int argc, char *argv[])
         windowMode, &QComboBox::activated,
         &window, [=](int)
         {
+            if (windowMode->currentData().toInt()>=0) {
+                fitGroupWindow();
+                if (spectrum->hasSpectrum())
+                    spectrum->resetZoom();
+            }
             requestPreview();
         });
 
