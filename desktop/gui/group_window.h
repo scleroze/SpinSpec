@@ -116,13 +116,15 @@ public:
     }
 };
 
-// Four percent of the resulting span on each side, with at least
-// three linewidths of margin for isolated narrow transitions.
+// Keep the multiplet in the central 70% of the plot, with at least
+// five linewidths on each side for isolated or closely spaced lines.
 inline Range padded(Range r,double fwhm)
 {
     if (!r.valid() || !std::isfinite(fwhm) || fwhm<=0)
         return {};
-    const double pad=std::max((r.hi-r.lo)*(0.04/0.92),3*fwhm);
+    constexpr double edgeFraction=0.15;
+    const double pad=std::max((r.hi-r.lo)*edgeFraction/(1-2*edgeFraction),
+                              5*fwhm);
     return {std::max(0.0,r.lo-pad),r.hi+pad};
 }
 
