@@ -62,6 +62,17 @@ extern "C" {
 #include <QStandardPaths>
 #include <QTemporaryFile>
 
+// Portable packages keep every executable next to the GUI. Retain
+// compatibility with the existing build/desktop-gui development layout.
+static QString numericalTool(const QString &name)
+{
+    const QDir bin(QCoreApplication::applicationDirPath());
+    const QString installed = bin.absoluteFilePath(name);
+    if (QFileInfo(installed).isFile())
+        return installed;
+    return bin.absoluteFilePath("../" + name);
+}
+
 // A compact presentation of the symmetric coupling matrix.
 // Format only the painted value: EditRole and the model retain the
 // original precision, including values loaded from a .set file.
@@ -1962,7 +1973,7 @@ int main(int argc, char *argv[])
             render->property("displayedWindowKey").toString() == windowKey);
 
         QDir bin(QCoreApplication::applicationDirPath());
-        QString localReader = bin.absoluteFilePath("../ssp_read_window.exe");
+        QString localReader = numericalTool("ssp_read_window.exe");
 
         QString mixer = bin.absoluteFilePath("SpinSpecIsotopeMix.exe");
         if (!QFileInfo(localReader).isFile() ||
@@ -2226,9 +2237,7 @@ int main(int argc, char *argv[])
                 return;
             }
 
-            QString engine = QDir(
-                QCoreApplication::applicationDirPath())
-                .absoluteFilePath("../spinspec.exe");
+            QString engine = numericalTool("spinspec.exe");
 
             if (!QFileInfo(engine).isFile())
             {

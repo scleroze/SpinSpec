@@ -1,0 +1,49 @@
+name: SpinSpec Desktop portable Windows x64
+
+on:
+  push:
+    branches: [desktop-16spin]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: spinspec-desktop-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  portable:
+    if: github.ref == 'refs/heads/desktop-16spin'
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - name: Check out the desktop sources
+        uses: actions/checkout@v4
+      - name: Install UCRT64 build dependencies
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            git
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-openblas
+            mingw-w64-ucrt-x86_64-gsl
+            mingw-w64-ucrt-x86_64-qt6-base
+            mingw-w64-ucrt-x86_64-qt6-svg
+      - name: Build and stage portable package
+        shell: msys2 {0}
+        run: bash desktop/packaging/build-portable.sh
+      - name: Smoke test the staged package without MSYS2 on PATH
+        shell: pwsh
+        run: ./desktop/packaging/test-portable.ps1
+      - name: Upload test package
+        uses: actions/upload-artifact@v4
+        with:
+          name: SpinSpecDesktop-1.0-rc1-win64
+          path: dist/SpinSpecDesktop-1.0-rc1-win64/
+          if-no-files-found: error
+          retention-days: 14
