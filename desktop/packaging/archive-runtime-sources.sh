@@ -12,6 +12,17 @@ out=dist/release
 mkdir -p "$stage/msys2" "$out"
 qtplugins="$(cygpath -u "$(qtpaths6 --query QT_INSTALL_PLUGINS | tr -d '\r')")"
 test -d "$qtplugins"
+# The vendor keyring is distributed as ASCII-armored OpenPGP keys.
+# gpgv expects a binary public keyring; use an isolated temporary home.
+keyhome=$(mktemp -d)
+trap 'rm -rf "$keyhome"' EXIT
+vendor_keys=/usr/share/pacman/keyrings/msys2.gpg
+test -s "$vendor_keys"
+if head -c 5 "$vendor_keys" | grep -q -- '-----'; then
+    gpg --batch --homedir "$keyhome" --dearmor --output "$keyhome/msys2-public.gpg" "$vendor_keys"
+else
+    cp "$vendor_keys" "$keyhome/msys2-public.gpg"
+fi
 manifest="$package/RUNTIME-SOURCES.tsv"
 printf 'dll\tbinary_package\tversion\tpackage_base\tsource_archive\tsource_url\n' > "$manifest"
 declare -A archived=() notified=()
@@ -69,8 +80,7 @@ while IFS= read -r -d '' dll; do
         # Verify using the vendor's installed public keyring directly;
         # pacman-key requires writable private trustdb permissions even
         # for detached verification on the hosted Windows runner.
-        test -s /usr/share/pacman/keyrings/msys2.gpg
-        gpgv --keyring /usr/share/pacman/keyrings/msys2.gpg "$archive.sig" "$archive"
+        gpgv --homedir "$keyhome" --keyring "$keyhome/msys2-public.gpg" "$archive.sig" "$archive"
         listing=$(tar -tf "$archive")
         if ! printf '%s\n' "$listing" | grep -E '(^|/)PKGBUILD$' >/dev/null; then
             echo "No build recipe in $filename" >&2
