@@ -3,6 +3,7 @@ message: "If you use SpinSpec Desktop in your research, please cite this softwar
 type: software
 title: "SpinSpec Desktop: Quantum simulation of NMR spectra"
 version: 1.0.0
+doi: "10.5281/zenodo.25292813"
 date-released: 2026-12-16
 license: GPL-3.0-or-later
 authors:
