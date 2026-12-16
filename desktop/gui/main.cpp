@@ -18,6 +18,7 @@
 #include <QHelpEvent>
 #include <QToolTip>
 #include "resource_estimate.h"
+#include "preview_grid.h"
 #include "group_window.h"
 #ifdef Q_OS_WIN
 #ifndef NOMINMAX
@@ -1621,6 +1622,9 @@ int main(int argc, char *argv[])
                 logTime("Renderer failed to start",timings->child);
                 timings->child.invalidate();
                 finishPreview(render->errorString(), false);
+            } else if (error == QProcess::Crashed &&
+                       !render->property("cancelRequested").toBool()) {
+                runLog->appendPlainText(render->errorString());
             }
         });
 
@@ -1675,7 +1679,6 @@ int main(int argc, char *argv[])
         }
 
         double fwhm = initial ? s.fwhm_hz : requestedFwhm;
-        double step = std::min(0.01, fwhm/10.0);
         QVector<double> refs;
         std::vector<double> radii;
 
@@ -1817,22 +1820,13 @@ int main(int argc, char *argv[])
             return;
         }
 
-        auto windowFits = [step](double lo,double hi) {
-            if (!std::isfinite(lo) || !std::isfinite(hi) ||
-                hi<=lo || lo<0 || step<=0)
-                return false;
-            const double intervals=std::ceil((hi-lo)/step);
-            if (!std::isfinite(intervals) || intervals<1)
-                return false;
-            const double actualStep=(hi-lo)/intervals;
-            if (actualStep<=0 || lo+actualStep==lo || hi-actualStep==hi)
-                return false;
-            const double nodes=intervals+2*std::ceil(100.0/actualStep)+3;
-            return std::isfinite(nodes) && nodes<=1999980;
-        };
-        const bool fullFits=windowFits(fullRange.lo,fullRange.hi);
+        const auto fullGrid=sspreview::choose(fullRange.lo,fullRange.hi,fwhm);
+        const bool fullFits=fullGrid.quality==sspreview::Quality::Fine ||
+                            fullGrid.quality==sspreview::Quality::Coarse;
 
-        if (initial)
+        // A cancelled initial range scan may leave the preceding
+        // job's menu intact. Populate it on the retry as well.
+        if (initial || render->property("windowMenuJob").toString()!=jobDir)
         {
             QSignalBlocker blocker(windowMode);
             windowMode->clear();
@@ -1877,6 +1871,7 @@ int main(int argc, char *argv[])
             windowMode->addItem("Custom range", -2);
             windowMode->setCurrentIndex(0);
             refreshWindowControls();
+            render->setProperty("windowMenuJob",jobDir);
         }
 
         // Full spectrum remains selectable, even at high fields.
@@ -1910,9 +1905,19 @@ int main(int argc, char *argv[])
             finishPreview("Invalid frequency range",false);
             return;
         }
-        const bool overview=!windowFits(lo,hi);
-        if (overview)
-            step=(hi-lo)/8192.0;
+        const auto grid=sspreview::choose(lo,hi,fwhm);
+        if (grid.quality==sspreview::Quality::Invalid) {
+            finishPreview("Frequency window below numerical precision",false);
+            return;
+        }
+        const bool overview=grid.quality==sspreview::Quality::Overview;
+        const double step=grid.step;
+        if (grid.quality==sspreview::Quality::Coarse)
+            runLog->appendPlainText(QString(
+                "Fine grid exceeds the size limit; using the previous detail resolution. "
+                "Single-line gridding error bound: <= %1%. "
+                "A narrower window may improve resolution.")
+                .arg(100.0*std::pow(step/fwhm,2),0,'g',6));
         const QString windowKey=(local ? QString("local:") : QString("full:"))+
             num(lo)+":"+num(hi)+(overview ? ":overview" : ":detail");
         render->setProperty("overview",overview);
@@ -2175,6 +2180,11 @@ int main(int argc, char *argv[])
         process, &QProcess::errorOccurred, &window,
         [=, &window](QProcess::ProcessError error)
         {
+            if (error == QProcess::Crashed &&
+                process->property("cancelRequested").toBool()) {
+                runLog->appendPlainText("Calculation process stopped after cancellation request.");
+                return;
+            }
             runLog->appendPlainText(process->errorString());
 
             if (error == QProcess::FailedToStart)
@@ -2341,6 +2351,8 @@ int main(int argc, char *argv[])
             }
 
             QString ramAvailable = "Unknown";
+            QString commitAvailable = "Unknown";
+            bool pagingWarningAccepted = false;
 #ifdef Q_OS_WIN
             MEMORYSTATUSEX memory{};
             memory.dwLength = sizeof(memory);
@@ -2348,16 +2360,38 @@ int main(int argc, char *argv[])
                 const auto physical = std::uint64_t(memory.ullAvailPhys);
                 const auto commit = std::uint64_t(memory.ullAvailPageFile);
                 ramAvailable = gib(physical)+" GiB";
-                if (physical < estimate.availableRamTarget ||
-                    commit < estimate.availableRamTarget) {
-                    QMessageBox::warning(&window,"Insufficient available memory",
-                        QString("Recommended available memory: %1 GiB.\n"
+                commitAvailable = gib(commit)+" GiB";
+                const auto decision=ssestimate::memoryDecision(
+                    physical,commit,estimate.availableRamTarget);
+                if (decision==ssestimate::MemoryDecision::BlockCommit) {
+                    QMessageBox::warning(&window,"Insufficient available commit",
+                        QString("Conservative available-memory budget: %1 GiB.\n"
                                 "Available physical RAM: %2 GiB.\n"
                                 "Available commit: %3 GiB.\n"
                                 "Close other applications or reduce the spin count.")
                             .arg(gib(estimate.availableRamTarget))
                             .arg(gib(physical)).arg(gib(commit)));
+                    timings->overall.invalidate();
                     return;
+                }
+                if (decision==ssestimate::MemoryDecision::WarnPhysical) {
+                    const auto answer=QMessageBox::question(&window,"Low physical RAM",
+                        QString("Recommended available RAM: %1 GiB.\n"
+                                "Available physical RAM: %2 GiB.\n"
+                                "Available commit: %3 GiB.\n\n"
+                                "The conservative commit budget is met, but Windows may "
+                                "use the page file. This can substantially slow the calculation "
+                                "and the computer. Closing other applications is recommended. "
+                                "Allocation is not guaranteed.\n\n"
+                                "Continue anyway?")
+                            .arg(gib(estimate.availableRamTarget))
+                            .arg(gib(physical)).arg(gib(commit)),
+                        QMessageBox::Yes | QMessageBox::No,QMessageBox::No);
+                    if (answer!=QMessageBox::Yes) {
+                        timings->overall.invalidate();
+                        return;
+                    }
+                    pagingWarningAccepted=true;
                 }
             }
 #endif
@@ -2368,7 +2402,8 @@ int main(int argc, char *argv[])
                 "Indicative engine time: %7\n"
                 "Estimated engine peak allocation: %8 GiB\n"
                 "Recommended available RAM: %9 GiB (available: %10)\n"
-                "Conservative disk budget: %11 GiB (available: %12 GiB)")
+                "Available commit: %11\n"
+                "Conservative disk budget: %12 GiB (available: %13 GiB)")
                 .arg(snapshot.model.nspins)
                 .arg(qulonglong(estimate.primary.dimension))
                 .arg(qulonglong(estimate.primary.largestBlock))
@@ -2379,6 +2414,7 @@ int main(int argc, char *argv[])
                 .arg(gib(estimate.primary.engineBytes))
                 .arg(gib(estimate.availableRamTarget))
                 .arg(ramAvailable)
+                .arg(commitAvailable)
                 .arg(gib(estimate.diskTarget))
                 .arg(gib(std::uint64_t(freeDisk)));
 
@@ -2437,6 +2473,8 @@ int main(int argc, char *argv[])
             runLog->clear();
             runLog->appendPlainText("Output: " + job.path());
             runLog->appendPlainText(estimateText);
+            if (pagingWarningAccepted)
+                runLog->appendPlainText("Low physical RAM warning accepted; paging may slow calculation.");
             runLog->appendPlainText("Time estimate is heuristic; rendering is additional.");
             if (groupCount > 0)
                 runLog->appendPlainText("Observer groups: " + ids.join(", "));
@@ -2455,7 +2493,7 @@ int main(int argc, char *argv[])
 
             // Do not count time spent considering the confirmation
             // dialog as quantum computation time.
-            if (snapshot.model.nspins >= 13 || estimate.seconds >= 10.0)
+            if (pagingWarningAccepted || snapshot.model.nspins >= 13 || estimate.seconds >= 10.0)
                 timings->overall.restart();
             logTime("Job preparation before engine start",timings->overall);
             process->setProperty("cancelRequested",false);
@@ -2560,3 +2598,4 @@ int main(int argc, char *argv[])
 
     return app.exec();
 }
+

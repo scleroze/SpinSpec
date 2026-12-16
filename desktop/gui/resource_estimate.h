@@ -70,6 +70,19 @@ inline Work work(unsigned n)
     return w;
 }
 
+enum class MemoryDecision { Allow, WarnPhysical, BlockCommit };
+
+inline MemoryDecision memoryDecision(std::uint64_t physical,
+                                     std::uint64_t commit,
+                                     std::uint64_t target)
+{
+    if (commit < target)
+        return MemoryDecision::BlockCommit;
+    if (physical < target)
+        return MemoryDecision::WarnPhysical;
+    return MemoryDecision::Allow;
+}
+
 struct Estimate {
     Work primary;
     unsigned observerPasses = 0;
