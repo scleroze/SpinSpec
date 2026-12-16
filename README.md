@@ -2,15 +2,21 @@
 
 **Desktop 1.0.0** (Windows x64): see [release notes and downloads](https://github.com/scleroze/SpinSpec/releases/tag/desktop-v1.0.0) and [portable user guide](desktop/README.md). This is the separate Desktop branch; the following historical web documentation describes SpinSpec 1.2.0, not the desktop's 16-spin engine.
 
+[![SpinSpec Desktop 1.0.0 DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25292813.svg)](https://doi.org/10.5281/zenodo.25292813)
+
+**Suggested desktop citation:** Kupriyanov, P. (2026). *SpinSpec Desktop: Quantum simulation of NMR spectra* (Version desktop-v1.0.0) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.25292813
+
+[Portable Windows x64 download](https://github.com/scleroze/SpinSpec/releases/download/desktop-v1.0.0/SpinSpecDesktop-1.0.0-win64.zip) · [Release notes and corresponding sources](https://github.com/scleroze/SpinSpec/releases/tag/desktop-v1.0.0)
+
 ## SpinSpec web project
 
 SpinSpec is a spin-1/2 nuclear magnetic resonance (NMR) spectrum simulator. It constructs and diagonalizes a coupled-spin Hamiltonian and computes transition frequencies and **relative** spectral line strengths. A C numerical engine produces discrete transitions, Lorentz-broadened spectra and JPEG plots. This repository also contains a FastAPI-based web front end.
 
 Online project: https://nmrspec.org
 
-[![Zenodo DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.23696822.svg)](https://doi.org/10.5281/zenodo.23696822)
+[![SpinSpec web 1.2.0 DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24537577.svg)](https://doi.org/10.5281/zenodo.24537577)
 
-**Current release:** [SpinSpec v1.2.0](https://github.com/scleroze/SpinSpec/releases/tag/v1.2.0) (25 November 2026). The [v1.0.0 archived scientific release](https://doi.org/10.5281/zenodo.23696822) has DOI [10.5281/zenodo.23696822](https://doi.org/10.5281/zenodo.23696822); that DOI refers to v1.0.0, not v1.2.0.
+**Current web release:** [SpinSpec v1.2.0](https://github.com/scleroze/SpinSpec/releases/tag/v1.2.0) (25 November 2026), DOI [10.5281/zenodo.24537577](https://doi.org/10.5281/zenodo.24537577). The [v1.0.0 archived scientific release](https://doi.org/10.5281/zenodo.23696822) has DOI [10.5281/zenodo.23696822](https://doi.org/10.5281/zenodo.23696822); that DOI refers to v1.0.0, not v1.2.0.
 
 ## What's new in SpinSpec 1.2.0
 
@@ -72,7 +78,7 @@ OMP_NUM_THREADS=1 ./engine_matrix two_spins.set
 
 The final command runs the example directly from the terminal. Look in the `bin/` directory for `Sp_00000.dat` (transition list), `Res_*_00000.dat` (broadened spectra), and `data_00000.jpg` (plot). Both compiled executables, `engine_matrix` and `matrix_graph`, must remain in the same working directory. To reproduce the archived first release, check out tag `v1.0.0` before building.
 
-**Python is not needed for this command-line workflow**; it is used for the separate FastAPI web server. Native Windows build instructions are not provided; on Windows, a Linux environment such as WSL is an option.
+**Python is not needed for this command-line workflow**; it is used for the separate FastAPI web server. This section describes the historical Linux web/CLI engine; for the native Windows desktop release, use the portable package above.
 
 ## Physical model
 
@@ -182,6 +188,6 @@ SpinSpec's original source code is distributed under the **GNU General Public Li
 
 The numerical C engine uses GNU Scientific Library (GSL), also under GPL. A standalone installation must provide the dependencies described above. The online service at [nmrspec.org](https://nmrspec.org) is a separate hosted deployment.
 
-**Academic citation:** if SpinSpec contributes to published NMR calculations, please cite the software and its version. See [CITATION.cff](CITATION.cff) for author metadata and the suggested citation. For scientific work performed with version **v1.0.0**, cite: Kupriyanov, P. (2026). *SpinSpec: Quantum simulation of NMR spectra* (Version 1.0.0) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.23696822. Citation is requested as an academic practice; it is not an additional restriction under the GPL.
+**Academic citation:** For Desktop 1.0.0, use the version-specific DOI [10.5281/zenodo.25292813](https://doi.org/10.5281/zenodo.25292813) and cite the software as above. The historical web v1.2.0 and v1.0.0 have separate DOIs (10.5281/zenodo.24537577 and 10.5281/zenodo.23696822, respectively). Citation is requested as an academic practice; it is not an additional restriction under the GPL.
 
 Copyright (c) 2026 Pavel Kupriyanov for the original SpinSpec contributions, subject to verification of any employer or contributor rights.
