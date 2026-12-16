@@ -6,7 +6,19 @@ Online project: https://nmrspec.org
 
 [![SpinSpec v1.2.0 DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24537577.svg)](https://doi.org/10.5281/zenodo.24537577)
 
-**Current release:** [SpinSpec v1.2.0](https://github.com/scleroze/SpinSpec/releases/tag/v1.2.0) (25 November 2026); Zenodo DOI: [10.5281/zenodo.24537577](https://doi.org/10.5281/zenodo.24537577). The earlier [v1.0.0 archive](https://doi.org/10.5281/zenodo.23696822) retains its own version-specific DOI [10.5281/zenodo.23696822](https://doi.org/10.5281/zenodo.23696822).
+**Current web release:** [SpinSpec v1.2.0](https://github.com/scleroze/SpinSpec/releases/tag/v1.2.0) (25 November 2026); Zenodo DOI: [10.5281/zenodo.24537577](https://doi.org/10.5281/zenodo.24537577). The earlier [v1.0.0 archive](https://doi.org/10.5281/zenodo.23696822) retains its own version-specific DOI [10.5281/zenodo.23696822](https://doi.org/10.5281/zenodo.23696822).
+
+## SpinSpec Desktop 1.0.0 — standalone Windows x64
+
+[![SpinSpec Desktop 1.0.0 DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25292813.svg)](https://doi.org/10.5281/zenodo.25292813)
+
+The first standalone release (16 December 2026) computes transition frequencies and relative strengths for up to **16 coupled spin-1/2 nuclei**, from zero field to high field, with cached interactive spectrum rendering. The web calculator remains limited to eight spins. The desktop software is free and open source (GPL-3.0-or-later).
+
+- [Download Windows x64 portable ZIP (55 MB)](https://github.com/scleroze/SpinSpec/releases/download/desktop-v1.0.0/SpinSpecDesktop-1.0.0-win64.zip) — extract the entire archive; no development tools are required.
+- [Release notes, corresponding source and checksums](https://github.com/scleroze/SpinSpec/releases/tag/desktop-v1.0.0)
+- [Version-specific scientific DOI: 10.5281/zenodo.25292813](https://doi.org/10.5281/zenodo.25292813)
+
+**Suggested desktop citation:** Kupriyanov, P. (2026). *SpinSpec Desktop: Quantum simulation of NMR spectra* (Version desktop-v1.0.0) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.25292813
 
 ## What's new in SpinSpec 1.2.0
 
@@ -68,7 +80,7 @@ OMP_NUM_THREADS=1 ./engine_matrix two_spins.set
 
 The final command runs the example directly from the terminal. Look in the `bin/` directory for `Sp_00000.dat` (transition list), `Res_*_00000.dat` (broadened spectra), and `data_00000.jpg` (plot). Both compiled executables, `engine_matrix` and `matrix_graph`, must remain in the same working directory. To reproduce the archived first release, check out tag `v1.0.0` before building.
 
-**Python is not needed for this command-line workflow**; it is used for the separate FastAPI web server. Native Windows build instructions are not provided; on Windows, a Linux environment such as WSL is an option.
+**Python is not needed for this command-line workflow**; it is used for the separate FastAPI web server. For the separate native Windows release, see SpinSpec Desktop above; the Linux CLI can also be used through WSL.
 
 ## Physical model
 
