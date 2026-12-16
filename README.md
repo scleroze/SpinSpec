@@ -1,4 +1,8 @@
-# SpinSpec
+# SpinSpec Desktop
+
+**Desktop 1.0.0** (Windows x64): see [release notes and downloads](https://github.com/scleroze/SpinSpec/releases/tag/desktop-v1.0.0) and [portable user guide](desktop/README.md). This is the separate Desktop branch; the following historical web documentation describes SpinSpec 1.2.0, not the desktop's 16-spin engine.
+
+## SpinSpec web project
 
 SpinSpec is a spin-1/2 nuclear magnetic resonance (NMR) spectrum simulator. It constructs and diagonalizes a coupled-spin Hamiltonian and computes transition frequencies and **relative** spectral line strengths. A C numerical engine produces discrete transitions, Lorentz-broadened spectra and JPEG plots. This repository also contains a FastAPI-based web front end.
 

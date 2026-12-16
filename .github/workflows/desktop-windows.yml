@@ -16,10 +16,16 @@ jobs:
   portable:
     if: github.ref == 'refs/heads/desktop-16spin'
     runs-on: windows-2022
-    timeout-minutes: 35
+    timeout-minutes: 55
     steps:
       - name: Check out the desktop sources
         uses: actions/checkout@v4
+      - name: Set up Python for numerical tests
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install reference-test dependency
+        run: python -m pip install numpy
       - name: Install UCRT64 build dependencies
         uses: msys2/setup-msys2@v2
         with:
@@ -27,6 +33,7 @@ jobs:
           update: true
           install: >-
             git
+            curl
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-ninja
@@ -37,13 +44,61 @@ jobs:
       - name: Build and stage portable package
         shell: msys2 {0}
         run: bash desktop/packaging/build-portable.sh
-      - name: Smoke test the staged package without MSYS2 on PATH
+      - name: Run portable startup, group and isotope tests
         shell: pwsh
         run: ./desktop/packaging/test-portable.ps1
-      - name: Upload test package
+      - name: Archive the exact corresponding sources
+        shell: msys2 {0}
+        run: bash desktop/packaging/archive-runtime-sources.sh
+      - name: Prepare ZIP for distribution
+        shell: pwsh
+        run: Compress-Archive -Path 'dist/SpinSpecDesktop-1.0.0-win64/*' -DestinationPath 'dist/release/SpinSpecDesktop-1.0.0-win64.zip'
+      - name: Upload verified distribution assets
         uses: actions/upload-artifact@v4
         with:
-          name: SpinSpecDesktop-1.0-rc1-win64
-          path: dist/SpinSpecDesktop-1.0-rc1-win64/
+          name: SpinSpecDesktop-1.0.0-distribution
+          path: dist/release/
           if-no-files-found: error
           retention-days: 14
+
+  publish:
+    needs: portable
+    if: github.event_name == 'push' && github.ref == 'refs/heads/desktop-16spin' && contains(github.event.head_commit.message, '[publish desktop 1.0.0]')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: SpinSpecDesktop-1.0.0-distribution
+          path: release-assets
+      - name: Validate and publish desktop release without changing web latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=desktop-v1.0.0
+          if gh release view "$tag" >/dev/null 2>&1 || git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
+            echo "Existing tag/release; refusing to overwrite it." >&2
+            exit 1
+          fi
+          cd release-assets
+          test -s SpinSpecDesktop-1.0.0-win64.zip
+          test -s SpinSpecDesktop-1.0.0-corresponding-sources.tar
+          unzip -t SpinSpecDesktop-1.0.0-win64.zip > /dev/null
+          tar -tf SpinSpecDesktop-1.0.0-corresponding-sources.tar > /dev/null
+          sha256sum SpinSpecDesktop-1.0.0-win64.zip SpinSpecDesktop-1.0.0-corresponding-sources.tar > SHA256SUMS.txt
+          cd ..
+          # Draft first, verify the upload, then make this distinct desktop
+          # release public. Do not replace the existing web latest release.
+          gh release create "$tag" --draft --target "$GITHUB_SHA" --latest=false \
+            --title 'SpinSpec Desktop 1.0.0 — standalone Windows NMR simulator' \
+            --notes-file desktop/packaging/RELEASE-NOTES-1.0.0.md \
+            release-assets/SpinSpecDesktop-1.0.0-win64.zip \
+            release-assets/SpinSpecDesktop-1.0.0-corresponding-sources.tar \
+            release-assets/SHA256SUMS.txt
+          gh release view "$tag" --json assets --jq '.assets[].name' | sort > /tmp/uploaded.txt
+          printf '%s\n' SHA256SUMS.txt SpinSpecDesktop-1.0.0-corresponding-sources.tar SpinSpecDesktop-1.0.0-win64.zip | sort > /tmp/expected.txt
+          diff -u /tmp/expected.txt /tmp/uploaded.txt
+          gh release edit "$tag" --draft=false --latest=false

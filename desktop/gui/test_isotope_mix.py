@@ -3,6 +3,7 @@
 Run from the repository root. New test directory; no existing data changed.
 """
 from pathlib import Path
+import argparse
 import csv
 import json
 import math
@@ -12,9 +13,19 @@ import tempfile
 
 root = Path.cwd()
 bin_dir = root / 'build'
-helper = bin_dir / 'desktop-gui' / 'SpinSpecIsotopeMix.exe'
-engine = bin_dir / 'spinspec.exe'
-reader = bin_dir / 'ssp_read_window.exe'
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--package', type=Path, help='Test the portable package instead of build/')
+args = parser.parse_args()
+if args.package:
+    runtime = args.package.resolve()
+    helper = runtime / 'SpinSpecIsotopeMix.exe'
+    engine = runtime / 'spinspec.exe'
+    reader = runtime / 'ssp_read_window.exe'
+else:
+    helper = bin_dir / 'desktop-gui' / 'SpinSpecIsotopeMix.exe'
+    engine = bin_dir / 'spinspec.exe'
+    reader = bin_dir / 'ssp_read_window.exe'
+bin_dir.mkdir(parents=True, exist_ok=True)
 for exe in (helper, engine, reader):
     if not exe.is_file():
         raise SystemExit(f'Missing executable: {exe}')

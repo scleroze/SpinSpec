@@ -1,5 +1,7 @@
 $ErrorActionPreference = 'Stop'
-$package = (Resolve-Path 'dist/SpinSpecDesktop-1.0-rc1-win64').Path
+$package = (Resolve-Path 'dist/SpinSpecDesktop-1.0.0-win64').Path
+$python = (Get-Command python -ErrorAction Stop).Source
+$repo = (Get-Location).Path
 $fixture = (Resolve-Path 'desktop/testdata/HP_earth.set').Path
 $work = Join-Path $env:RUNNER_TEMP 'SpinSpec portable smoke'
 New-Item -ItemType Directory -Path $work -ErrorAction Stop | Out-Null
@@ -35,3 +37,10 @@ try {
 } finally {
     Pop-Location
 }
+
+# Run the existing analytical integration tests against the deployed EXEs,
+# not the development tree, with only Windows system directories in PATH.
+& $python (Join-Path $repo 'desktop/test_group_reference.py') --engine (Join-Path $package 'spinspec.exe') --reader (Join-Path $package 'ssp_read_window.exe')
+if ($LASTEXITCODE -ne 0) { throw 'Group reference integration test failed' }
+& $python (Join-Path $repo 'desktop/gui/test_isotope_mix.py') --package $package
+if ($LASTEXITCODE -ne 0) { throw 'Isotope mixture integration test failed' }

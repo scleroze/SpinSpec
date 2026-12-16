@@ -9,7 +9,7 @@ fi
 cd "$(git rev-parse --show-toplevel)"
 revision=$(git rev-parse HEAD)
 build=build
-package=dist/SpinSpecDesktop-1.0-rc1-win64
+package=dist/SpinSpecDesktop-1.0.0-win64
 mkdir -p "$build" dist
 if [[ -e "$package" ]]; then
     echo "Remove or rename the previous package directory first: $package" >&2
@@ -75,9 +75,10 @@ while :; do
 done
 
 cp LICENSE "$package/LICENSE.txt"
+cp CITATION.cff "$package/CITATION.cff"
 cp desktop/packaging/README-portable.txt "$package/README.txt"
 {
-    printf 'SpinSpec Desktop 1.0 release candidate 1 (Windows x64 UCRT64)\n'
+    printf 'SpinSpec Desktop 1.0.0 (Windows x64 UCRT64)\n'
     printf 'Source: https://github.com/scleroze/SpinSpec/tree/%s\n' "$revision"
     printf 'Source revision: %s\n\nMSYS2 installed package versions:\n' "$revision"
     pacman -Q

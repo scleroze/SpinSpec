@@ -1,30 +1,26 @@
 cff-version: 1.2.0
-message: >-
-  If you use SpinSpec to simulate or analyze NMR spectra in a scientific
-  publication, thesis, or presentation, please cite this software.
+message: "If you use SpinSpec Desktop in your research, please cite this software and state the version and model parameters."
 type: software
+title: "SpinSpec Desktop: Quantum simulation of NMR spectra"
+version: 1.0.0
+date-released: 2026-12-16
 license: GPL-3.0-or-later
-version: 1.2.0
-date-released: 2026-11-25
-title: "SpinSpec: Quantum simulation of NMR spectra"
 authors:
   - family-names: Kupriyanov
     given-names: Pavel
     orcid: "https://orcid.org/0000-0002-6610-2785"
 abstract: >-
-  SpinSpec computes transition frequencies and relative spectral intensities
-  for coupled spin-1/2 nuclear magnetic resonance systems by constructing
-  and diagonalizing the spin Hamiltonian, with Zeeman and scalar J couplings.
-  The exact Hamiltonian diagonalization uses conserved total-Mz blocks.
-  Both observation modes use a signed gamma-weighted transverse operator;
-  optional group-resolved output includes coherent interference and invariant
-  degenerate-energy-block transition strengths. Version 1.2 adds optimized
-  transitions, cached spectrum replotting and independent plot-axis controls.
+  SpinSpec Desktop calculates transition frequencies and relative
+  gamma-weighted transverse operator strengths for up to 16 coupled spin-1/2
+  nuclei using exact block diagonalization by total spin projection.
+  The Windows application supports cached spectrum rendering, observation
+  group components and signed interference, single-site carbon-13 or
+  silicon-29 isotope mixtures, and SVG/PNG export.
 repository-code: "https://github.com/scleroze/SpinSpec"
-url: "https://nmrspec.org"
+url: "https://github.com/scleroze/SpinSpec/releases/tag/desktop-v1.0.0"
 keywords:
   - nuclear magnetic resonance
   - NMR simulation
   - J coupling
-  - spin Hamiltonian
-  - Earth's magnetic field
+  - quantum mechanics
+  - low-field NMR
