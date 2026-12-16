@@ -66,7 +66,11 @@ while IFS= read -r -d '' dll; do
         archive="$stage/msys2/$filename"
         curl --fail --show-error --silent --location --retry 3 "$url" -o "$archive"
         curl --fail --show-error --silent --location --retry 3 "$url.sig" -o "$archive.sig"
-        pacman-key --verify "$archive.sig" "$archive"
+        # Verify using the vendor's installed public keyring directly;
+        # pacman-key requires writable private trustdb permissions even
+        # for detached verification on the hosted Windows runner.
+        test -s /usr/share/pacman/keyrings/msys2.gpg
+        gpgv --keyring /usr/share/pacman/keyrings/msys2.gpg "$archive.sig" "$archive"
         listing=$(tar -tf "$archive")
         if ! printf '%s\n' "$listing" | grep -E '(^|/)PKGBUILD$' >/dev/null; then
             echo "No build recipe in $filename" >&2
